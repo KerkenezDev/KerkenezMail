@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text.Json;
 using Microsoft.Win32;
 using KerkenezMail.Models;
 
@@ -195,19 +194,11 @@ namespace KerkenezMail.Services
 
         public static string BuildMcpConfigJson()
         {
-            var obj = new
-            {
-                mcpServers = new Dictionary<string, object>
-                {
-                    ["kmail"] = new
-                    {
-                        command = ConfigService.KmailExePath,
-                        args = new[] { "mcp" }
-                    }
-                }
-            };
-
-            return JsonSerializer.Serialize(obj, new JsonSerializerOptions { WriteIndented = true });
+            return string.Join(Environment.NewLine,
+                "\"kmail\": {",
+                "  \"command\": \"kmail\",",
+                "  \"args\": [\"mcp\"]",
+                "}");
         }
 
         private static string ReadBinaryVersion(string exePath, string fallback)
