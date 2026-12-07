@@ -16,6 +16,7 @@ namespace KerkenezMail.UI.Tabs
         private readonly ConfigService _configService;
         private readonly LlmSummarizerService _llmService;
         private readonly MailDatabaseService? _mailDb;
+        private readonly AgentSettingsService _agentSettingsService;
         private readonly IProgress<string> _logger;
 
         // AI Backend Selection & Containers
@@ -207,13 +208,48 @@ namespace KerkenezMail.UI.Tabs
         private Label _lblSecAskMorePrompt = null!;
         private Label _lblAskMorePromptDesc = null!;
 
+        // Agent / kmail controls
+        private Label _lblSecAgent = null!;
+        private CheckBox _chkEnableKmail = null!;
+        private Label _lblKmailStatus = null!;
+        private Button _btnInstallUpdateKmail = null!;
+        private Button _btnCopyMcpConfig = null!;
+        private CheckBox _chkSyncDraftsToImap = null!;
+        private CheckBox _chkAllowSafeIncomingAtt = null!;
+        private Label _lblMaxIncomingAttMb = null!;
+        private NumericUpDown _numMaxIncomingAttMb = null!;
+        private Label _lblAgentAccountsHeader = null!;
+        private TableLayoutPanel _tblAgentAccounts = null!;
+        private readonly Dictionary<string, (CheckBox ReadDraft, CheckBox SendV2)> _agentAccountCheckboxes = new(StringComparer.OrdinalIgnoreCase);
+        private Label _lblAgentSendMode = null!;
+        private ComboBox _cboAgentSendMode = null!;
+        private Label _lblAgentV2Note = null!;
+        private Label _lblAgentAllowlist = null!;
+        private TextBox _txtTrustedAllowlist = null!;
+        private CheckBox _chkUnrestrictedAutoSend = null!;
+        private CheckBox _chkAllowOutboundAtt = null!;
+        private Label _lblAgentAllowedFolders = null!;
+        private TextBox _txtOutboundAttFolders = null!;
+        private Label _lblAgentRateLimits = null!;
+        private NumericUpDown _numMaxSendsPerHour = null!;
+        private NumericUpDown _numMaxRecipientsPerEmail = null!;
+        private FlowLayoutPanel _pnlAgentPauseBanner = null!;
+        private Label _lblAgentPausedBanner = null!;
+        private Button _btnResumeAgentSend = null!;
+
         private FlowLayoutPanel _mainFlow = null!;
 
-        public SettingsView(ConfigService configService, LlmSummarizerService llmService, IProgress<string> logger, MailDatabaseService? mailDb = null)
+        public SettingsView(
+            ConfigService configService,
+            LlmSummarizerService llmService,
+            IProgress<string> logger,
+            MailDatabaseService? mailDb = null,
+            AgentSettingsService? agentSettingsService = null)
         {
             _configService = configService;
             _llmService = llmService;
             _mailDb = mailDb;
+            _agentSettingsService = agentSettingsService ?? new AgentSettingsService();
             _logger = logger;
 
             InitializeComponent();
@@ -1690,6 +1726,279 @@ namespace KerkenezMail.UI.Tabs
             pnlTrayCard.Controls.Add(_chkStartWithWindows);
             pnlTrayCard.Controls.Add(rowDaemonAction);
 
+            // ==================== 3B. Agent / kmail CLI & MCP Section ====================
+            var pnlAgentCard = CreateCardPanel(ContentW);
+            _lblSecAgent = CreateSectionHeader(Lang.T(StringKeys.SettingsSecAgent));
+
+            _chkEnableKmail = new CheckBox
+            {
+                Text = Lang.T(StringKeys.SettingsAgentEnableKmail),
+                AutoSize = true,
+                MaximumSize = new Size(ContentW - 32, 0),
+                Margin = new Padding(0, 0, 0, 6),
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold)
+            };
+
+            _lblKmailStatus = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsAgentStatusNotInstalled),
+                AutoSize = false,
+                Width = ContentW - 32,
+                Height = 32,
+                Font = new Font("Segoe UI", 8.5F),
+                ForeColor = Color.FromArgb(75, 85, 99),
+                Margin = new Padding(0, 0, 0, 6)
+            };
+
+            var rowKmailActions = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+
+            _btnInstallUpdateKmail = new Button
+            {
+                Text = "📦  " + Lang.T(StringKeys.SettingsAgentBtnInstallUpdate),
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(12, 5, 12, 5),
+                Margin = new Padding(0, 0, 8, 0),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand
+            };
+            _btnInstallUpdateKmail.Click += OnInstallUpdateKmailClick;
+
+            _btnCopyMcpConfig = new Button
+            {
+                Text = "📋  " + Lang.T(StringKeys.SettingsAgentBtnCopyMcp),
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(12, 5, 12, 5),
+                Margin = new Padding(0),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand
+            };
+            _btnCopyMcpConfig.Click += OnCopyMcpConfigClick;
+
+            rowKmailActions.Controls.Add(_btnInstallUpdateKmail);
+            rowKmailActions.Controls.Add(_btnCopyMcpConfig);
+
+            _chkSyncDraftsToImap = new CheckBox
+            {
+                Text = Lang.T(StringKeys.SettingsAgentSyncDrafts),
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 6),
+                Font = new Font("Segoe UI", 9F)
+            };
+
+            _chkAllowSafeIncomingAtt = new CheckBox
+            {
+                Text = Lang.T(StringKeys.SettingsAgentAllowIncomingAtt),
+                AutoSize = true,
+                MaximumSize = new Size(ContentW - 32, 0),
+                Margin = new Padding(0, 0, 0, 6),
+                Font = new Font("Segoe UI", 9F)
+            };
+
+            var rowMaxAttSize = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(18, 0, 0, 10)
+            };
+            _lblMaxIncomingAttMb = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsAgentMaxAttSizeMb),
+                AutoSize = true,
+                Margin = new Padding(0, 4, 8, 0),
+                Font = new Font("Segoe UI", 9F)
+            };
+            _numMaxIncomingAttMb = new NumericUpDown { Width = 70, Minimum = 1, Maximum = 100, Value = 10, Font = new Font("Segoe UI", 9F) };
+            rowMaxAttSize.Controls.Add(_lblMaxIncomingAttMb);
+            rowMaxAttSize.Controls.Add(_numMaxIncomingAttMb);
+
+            _lblAgentAccountsHeader = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsAgentAccountsHeader),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                Margin = new Padding(0, 4, 0, 6)
+            };
+
+            _tblAgentAccounts = new TableLayoutPanel
+            {
+                Width = ContentW - 32,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 3,
+                CellBorderStyle = TableLayoutPanelCellBorderStyle.Single,
+                Margin = new Padding(0, 0, 0, 10)
+            };
+            _tblAgentAccounts.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 56F));
+            _tblAgentAccounts.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22F));
+            _tblAgentAccounts.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22F));
+
+            _lblAgentSendMode = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsAgentSendModeHeader),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                Margin = new Padding(0, 4, 0, 4)
+            };
+            _cboAgentSendMode = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 340,
+                Margin = new Padding(0, 0, 0, 4),
+                Font = new Font("Segoe UI", 9F)
+            };
+            _cboAgentSendMode.Items.Add(Lang.T(StringKeys.SettingsAgentModeDraftsOnly));
+            _cboAgentSendMode.Items.Add(Lang.T(StringKeys.SettingsAgentModePromptOnSend));
+            _cboAgentSendMode.Items.Add(Lang.T(StringKeys.SettingsAgentModeTrustedAuto));
+
+            _lblAgentV2Note = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsAgentV2Note),
+                AutoSize = false,
+                Width = ContentW - 32,
+                Height = 30,
+                Font = new Font("Segoe UI", 8.25F, FontStyle.Italic),
+                ForeColor = Color.FromArgb(100, 110, 125),
+                Margin = new Padding(0, 0, 0, 6)
+            };
+
+            _lblAgentAllowlist = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsAgentAllowlistHeader),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.75F),
+                Margin = new Padding(0, 2, 0, 4)
+            };
+            _txtTrustedAllowlist = new TextBox
+            {
+                Width = ContentW - 32,
+                Font = new Font("Segoe UI", 9F),
+                Margin = new Padding(0, 0, 0, 6),
+                PlaceholderText = "alice@example.com, @mycompany.com"
+            };
+
+            _chkUnrestrictedAutoSend = new CheckBox
+            {
+                Text = Lang.T(StringKeys.SettingsAgentUnrestrictedAuto),
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 6),
+                Font = new Font("Segoe UI", 8.75F)
+            };
+
+            _chkAllowOutboundAtt = new CheckBox
+            {
+                Text = Lang.T(StringKeys.SettingsAgentOutboundAttHeader),
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 4),
+                Font = new Font("Segoe UI", 8.75F)
+            };
+
+            _lblAgentAllowedFolders = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsAgentAllowedFolders),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.75F),
+                Margin = new Padding(0, 2, 0, 4)
+            };
+            _txtOutboundAttFolders = new TextBox
+            {
+                Width = ContentW - 32,
+                Font = new Font("Segoe UI", 9F),
+                Margin = new Padding(0, 0, 0, 8),
+                PlaceholderText = @"C:\Users\You\Documents\AgentOutbox"
+            };
+
+            _lblAgentRateLimits = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsAgentRateLimitsHeader),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.75F),
+                Margin = new Padding(0, 2, 0, 4)
+            };
+            var rowAgentRateLimits = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            _numMaxSendsPerHour = new NumericUpDown { Width = 75, Minimum = 1, Maximum = 200, Value = 10, Margin = new Padding(0, 0, 12, 0), Font = new Font("Segoe UI", 9F) };
+            _numMaxRecipientsPerEmail = new NumericUpDown { Width = 75, Minimum = 1, Maximum = 50, Value = 5, Font = new Font("Segoe UI", 9F) };
+            rowAgentRateLimits.Controls.Add(_numMaxSendsPerHour);
+            rowAgentRateLimits.Controls.Add(_numMaxRecipientsPerEmail);
+
+            _pnlAgentPauseBanner = new FlowLayoutPanel
+            {
+                Width = ContentW - 32,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                BackColor = Color.FromArgb(255, 244, 229),
+                Padding = new Padding(8, 6, 8, 6),
+                Margin = new Padding(0, 6, 0, 2),
+                Visible = false
+            };
+            _lblAgentPausedBanner = new Label
+            {
+                Text = "",
+                AutoSize = true,
+                ForeColor = Color.FromArgb(160, 65, 0),
+                Font = new Font("Segoe UI", 8.75F, FontStyle.Bold),
+                Margin = new Padding(0, 4, 10, 0)
+            };
+            _btnResumeAgentSend = new Button
+            {
+                Text = "▶ " + Lang.T(StringKeys.SettingsAgentBtnResume),
+                UseMnemonic = false,
+                AutoSize = true,
+                Padding = new Padding(10, 3, 10, 3),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand
+            };
+            _btnResumeAgentSend.Click += (s, e) =>
+            {
+                _mailDb?.ClearAgentSendPause();
+                RefreshKmailStatus();
+                _logger.Report("[✓] [kmail] Resumed agent sending.");
+            };
+            _pnlAgentPauseBanner.Controls.Add(_lblAgentPausedBanner);
+            _pnlAgentPauseBanner.Controls.Add(_btnResumeAgentSend);
+
+            pnlAgentCard.Controls.Add(_lblSecAgent);
+            pnlAgentCard.Controls.Add(_chkEnableKmail);
+            pnlAgentCard.Controls.Add(_lblKmailStatus);
+            pnlAgentCard.Controls.Add(rowKmailActions);
+            pnlAgentCard.Controls.Add(_chkSyncDraftsToImap);
+            pnlAgentCard.Controls.Add(_chkAllowSafeIncomingAtt);
+            pnlAgentCard.Controls.Add(rowMaxAttSize);
+            pnlAgentCard.Controls.Add(_lblAgentAccountsHeader);
+            pnlAgentCard.Controls.Add(_tblAgentAccounts);
+            pnlAgentCard.Controls.Add(_lblAgentSendMode);
+            pnlAgentCard.Controls.Add(_cboAgentSendMode);
+            pnlAgentCard.Controls.Add(_lblAgentV2Note);
+            pnlAgentCard.Controls.Add(_lblAgentAllowlist);
+            pnlAgentCard.Controls.Add(_txtTrustedAllowlist);
+            pnlAgentCard.Controls.Add(_chkUnrestrictedAutoSend);
+            pnlAgentCard.Controls.Add(_chkAllowOutboundAtt);
+            pnlAgentCard.Controls.Add(_lblAgentAllowedFolders);
+            pnlAgentCard.Controls.Add(_txtOutboundAttFolders);
+            pnlAgentCard.Controls.Add(_lblAgentRateLimits);
+            pnlAgentCard.Controls.Add(rowAgentRateLimits);
+            pnlAgentCard.Controls.Add(_pnlAgentPauseBanner);
+
             // ==================== 4. Prompt Template Section ====================
             var pnlPromptCard = CreateCardPanel(ContentW);
             
@@ -1796,6 +2105,7 @@ namespace KerkenezMail.UI.Tabs
             _mainFlow.Controls.Add(pnlDatabaseCard);
             _mainFlow.Controls.Add(pnlUiCard);
             _mainFlow.Controls.Add(pnlTrayCard);
+            _mainFlow.Controls.Add(pnlAgentCard);
             _mainFlow.Controls.Add(pnlPromptCard);
             _mainFlow.Controls.Add(pnlAskMorePromptCard);
             _mainFlow.Controls.Add(pnlButtons);
@@ -2087,6 +2397,123 @@ namespace KerkenezMail.UI.Tabs
 
             _txtPrompt.Text = s.SystemPrompt;
             _txtAskMorePrompt.Text = s.AskMoreSystemPrompt;
+
+            // Agent / kmail settings
+            LoadAgentSettingsIntoUi();
+        }
+
+        private void LoadAgentSettingsIntoUi()
+        {
+            var agent = _agentSettingsService.Load();
+            _chkEnableKmail.Checked = agent.KmailEnabled;
+            _chkSyncDraftsToImap.Checked = agent.SyncDraftsToImap;
+            _chkAllowSafeIncomingAtt.Checked = agent.AllowSafeIncomingAttachmentDownloads;
+            _numMaxIncomingAttMb.Value = Math.Clamp(agent.MaxIncomingAttachmentSizeMb, 1, 100);
+            _cboAgentSendMode.SelectedIndex = Math.Clamp((int)agent.SendMode, 0, 2);
+            _txtTrustedAllowlist.Text = string.Join(", ", agent.TrustedRecipientAllowlist);
+            _chkUnrestrictedAutoSend.Checked = agent.AllowUnrestrictedAutoSend;
+            _chkAllowOutboundAtt.Checked = agent.AllowOutboundAttachments;
+            _txtOutboundAttFolders.Text = string.Join("; ", agent.AllowedOutboundAttachmentFolders);
+            _numMaxSendsPerHour.Value = Math.Clamp(agent.MaxSendsPerHour, 1, 200);
+            _numMaxRecipientsPerEmail.Value = Math.Clamp(agent.MaxRecipientsPerEmail, 1, 50);
+
+            RebuildAgentAccountsTable(agent);
+            RefreshKmailStatus();
+        }
+
+        private void RebuildAgentAccountsTable(AgentSettings agent)
+        {
+            _tblAgentAccounts.SuspendLayout();
+            _tblAgentAccounts.Controls.Clear();
+            _tblAgentAccounts.RowStyles.Clear();
+            _agentAccountCheckboxes.Clear();
+
+            _tblAgentAccounts.RowCount = 1;
+            _tblAgentAccounts.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            _tblAgentAccounts.Controls.Add(new Label { Text = Lang.T(StringKeys.SettingsAgentColAccount), AutoSize = true, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), Margin = new Padding(6, 4, 6, 4) }, 0, 0);
+            _tblAgentAccounts.Controls.Add(new Label { Text = Lang.T(StringKeys.SettingsAgentColReadDraft), AutoSize = true, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), Margin = new Padding(6, 4, 6, 4) }, 1, 0);
+            _tblAgentAccounts.Controls.Add(new Label { Text = Lang.T(StringKeys.SettingsAgentColSendV2), AutoSize = true, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), Margin = new Padding(6, 4, 6, 4) }, 2, 0);
+
+            var accounts = _configService.GetAccounts();
+            for (int i = 0; i < accounts.Count; i++)
+            {
+                var acc = accounts[i];
+                var perm = agent.GetAccountPermission(acc.Id);
+                int rowIdx = i + 1;
+                _tblAgentAccounts.RowCount++;
+                _tblAgentAccounts.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+                var lblAcc = new Label
+                {
+                    Text = $"{acc.Name} ({acc.Email})",
+                    AutoSize = true,
+                    Margin = new Padding(6, 5, 6, 5),
+                    ForeColor = acc.IsEnabled ? Color.FromArgb(30, 35, 45) : Color.Gray
+                };
+                var chkRead = new CheckBox
+                {
+                    Checked = perm.AllowReadAndDraft,
+                    AutoSize = true,
+                    Margin = new Padding(12, 4, 6, 4)
+                };
+                var chkSend = new CheckBox
+                {
+                    Checked = perm.AllowSend,
+                    AutoSize = true,
+                    Margin = new Padding(12, 4, 6, 4)
+                };
+
+                _tblAgentAccounts.Controls.Add(lblAcc, 0, rowIdx);
+                _tblAgentAccounts.Controls.Add(chkRead, 1, rowIdx);
+                _tblAgentAccounts.Controls.Add(chkSend, 2, rowIdx);
+                _agentAccountCheckboxes[acc.Id] = (chkRead, chkSend);
+            }
+
+            _tblAgentAccounts.ResumeLayout();
+        }
+
+        public void RefreshKmailStatus()
+        {
+            if (this.IsDisposed || _lblKmailStatus == null) return;
+            if (this.InvokeRequired)
+            {
+                this.BeginInvoke(new Action(RefreshKmailStatus));
+                return;
+            }
+
+            var info = KmailInstallerService.GetStatus(_agentSettingsService.Load());
+            if (info.IsUpdatePendingLocked)
+            {
+                _lblKmailStatus.ForeColor = Color.DarkOrange;
+                _lblKmailStatus.Text = Lang.T(StringKeys.SettingsAgentStatusUpdatePending);
+            }
+            else if (info.IsBinaryPresent)
+            {
+                _lblKmailStatus.ForeColor = info.NeedsUpdate ? Color.DarkOrange : Color.DarkGreen;
+                string ver = string.IsNullOrWhiteSpace(info.InstalledVersion) ? info.AppVersion : info.InstalledVersion;
+                string pathStatus = info.IsOnUserPath ? "On User PATH" : "Not on PATH";
+                _lblKmailStatus.Text = Lang.Format(StringKeys.SettingsAgentStatusInstalled, ver, info.BinaryPath, pathStatus);
+            }
+            else
+            {
+                _lblKmailStatus.ForeColor = Color.FromArgb(95, 105, 120);
+                _lblKmailStatus.Text = Lang.T(StringKeys.SettingsAgentStatusNotInstalled);
+            }
+
+            if (_pnlAgentPauseBanner != null && _mailDb != null)
+            {
+                var pausedUntil = _mailDb.GetAgentSendPausedUntilUtc();
+                if (pausedUntil.HasValue && pausedUntil.Value > DateTimeOffset.UtcNow)
+                {
+                    _lblAgentPausedBanner.Text = Lang.Format(StringKeys.SettingsAgentPausedBanner, pausedUntil.Value.LocalDateTime.ToString("HH:mm:ss"));
+                    _btnResumeAgentSend.Text = "▶ " + Lang.T(StringKeys.SettingsAgentBtnResume);
+                    _pnlAgentPauseBanner.Visible = true;
+                }
+                else
+                {
+                    _pnlAgentPauseBanner.Visible = false;
+                }
+            }
         }
 
         private void PopulateLanguageDropdown()
@@ -2254,6 +2681,33 @@ namespace KerkenezMail.UI.Tabs
             if (_lblSecPrompt != null) _lblSecPrompt.Text = Lang.T(StringKeys.SettingsSecPrompt);
             if (_lblSecAskMorePrompt != null) _lblSecAskMorePrompt.Text = Lang.T(StringKeys.SettingsSecAskMorePrompt);
             if (_lblAskMorePromptDesc != null) _lblAskMorePromptDesc.Text = Lang.T(StringKeys.SettingsAskMorePromptDesc);
+
+            // 5B. Agent / kmail
+            if (_lblSecAgent != null) _lblSecAgent.Text = Lang.T(StringKeys.SettingsSecAgent);
+            if (_chkEnableKmail != null) _chkEnableKmail.Text = Lang.T(StringKeys.SettingsAgentEnableKmail);
+            if (_btnInstallUpdateKmail != null) _btnInstallUpdateKmail.Text = "📦  " + Lang.T(StringKeys.SettingsAgentBtnInstallUpdate);
+            if (_btnCopyMcpConfig != null) _btnCopyMcpConfig.Text = "📋  " + Lang.T(StringKeys.SettingsAgentBtnCopyMcp);
+            if (_chkSyncDraftsToImap != null) _chkSyncDraftsToImap.Text = Lang.T(StringKeys.SettingsAgentSyncDrafts);
+            if (_chkAllowSafeIncomingAtt != null) _chkAllowSafeIncomingAtt.Text = Lang.T(StringKeys.SettingsAgentAllowIncomingAtt);
+            if (_lblMaxIncomingAttMb != null) _lblMaxIncomingAttMb.Text = Lang.T(StringKeys.SettingsAgentMaxAttSizeMb);
+            if (_lblAgentAccountsHeader != null) _lblAgentAccountsHeader.Text = Lang.T(StringKeys.SettingsAgentAccountsHeader);
+            if (_lblAgentSendMode != null) _lblAgentSendMode.Text = Lang.T(StringKeys.SettingsAgentSendModeHeader);
+            if (_cboAgentSendMode != null && _cboAgentSendMode.Items.Count >= 3)
+            {
+                int prev = _cboAgentSendMode.SelectedIndex;
+                _cboAgentSendMode.Items[0] = Lang.T(StringKeys.SettingsAgentModeDraftsOnly);
+                _cboAgentSendMode.Items[1] = Lang.T(StringKeys.SettingsAgentModePromptOnSend);
+                _cboAgentSendMode.Items[2] = Lang.T(StringKeys.SettingsAgentModeTrustedAuto);
+                _cboAgentSendMode.SelectedIndex = prev >= 0 ? prev : 0;
+            }
+            if (_lblAgentV2Note != null) _lblAgentV2Note.Text = Lang.T(StringKeys.SettingsAgentV2Note);
+            if (_lblAgentAllowlist != null) _lblAgentAllowlist.Text = Lang.T(StringKeys.SettingsAgentAllowlistHeader);
+            if (_chkUnrestrictedAutoSend != null) _chkUnrestrictedAutoSend.Text = Lang.T(StringKeys.SettingsAgentUnrestrictedAuto);
+            if (_chkAllowOutboundAtt != null) _chkAllowOutboundAtt.Text = Lang.T(StringKeys.SettingsAgentOutboundAttHeader);
+            if (_lblAgentAllowedFolders != null) _lblAgentAllowedFolders.Text = Lang.T(StringKeys.SettingsAgentAllowedFolders);
+            if (_lblAgentRateLimits != null) _lblAgentRateLimits.Text = Lang.T(StringKeys.SettingsAgentRateLimitsHeader);
+            RefreshKmailStatus();
+
             if (_btnSave != null) _btnSave.Text = "💾 " + Lang.T(StringKeys.SettingsBtnSave);
             if (_btnReset != null) _btnReset.Text = "↺ " + Lang.T(StringKeys.SettingsBtnReset);
         }
@@ -2909,6 +3363,83 @@ namespace KerkenezMail.UI.Tabs
 
             SetStartupWithWindows(s.StartWithWindows);
             _configService.SaveConfig();
+
+            SaveAgentSettingsFromUi();
+        }
+
+        private void SaveAgentSettingsFromUi()
+        {
+            var agent = _agentSettingsService.Load();
+            agent.KmailEnabled = _chkEnableKmail.Checked;
+            agent.SyncDraftsToImap = _chkSyncDraftsToImap.Checked;
+            agent.AllowSafeIncomingAttachmentDownloads = _chkAllowSafeIncomingAtt.Checked;
+            agent.MaxIncomingAttachmentSizeMb = (int)_numMaxIncomingAttMb.Value;
+            agent.SendMode = (AgentSendMode)Math.Clamp(_cboAgentSendMode.SelectedIndex, 0, 2);
+            agent.TrustedRecipientAllowlist = _txtTrustedAllowlist.Text
+                .Split(new[] { ',', ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(x => x.Trim())
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            agent.AllowUnrestrictedAutoSend = _chkUnrestrictedAutoSend.Checked;
+            agent.AllowOutboundAttachments = _chkAllowOutboundAtt.Checked;
+            agent.AllowedOutboundAttachmentFolders = _txtOutboundAttFolders.Text
+                .Split(new[] { ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(x => x.Trim())
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            agent.MaxSendsPerHour = (int)_numMaxSendsPerHour.Value;
+            agent.MaxRecipientsPerEmail = (int)_numMaxRecipientsPerEmail.Value;
+
+            foreach (var kv in _agentAccountCheckboxes)
+            {
+                agent.SetAccountPermission(kv.Key, kv.Value.ReadDraft.Checked, kv.Value.SendV2.Checked);
+            }
+
+            _agentSettingsService.Save(agent);
+
+            if (agent.KmailEnabled)
+            {
+                var status = KmailInstallerService.GetStatus(agent);
+                if (!status.IsBinaryPresent || status.NeedsUpdate || !status.IsOnUserPath)
+                {
+                    var res = KmailInstallerService.InstallOrUpdate(_agentSettingsService);
+                    _logger.Report(res.Success ? $"[✓] [kmail] {res.Message}" : $"[!] [kmail] {res.Message}");
+                }
+            }
+            else if (File.Exists(ConfigService.KmailExePath))
+            {
+                var res = KmailInstallerService.Uninstall(removePathIfEmpty: true);
+                _logger.Report(res.Success ? $"[✓] [kmail] {res.Message}" : $"[!] [kmail] {res.Message}");
+            }
+
+            RefreshKmailStatus();
+        }
+
+        private void OnInstallUpdateKmailClick(object? sender, EventArgs e)
+        {
+            _chkEnableKmail.Checked = true;
+            var agent = _agentSettingsService.Load();
+            agent.KmailEnabled = true;
+            _agentSettingsService.Save(agent);
+
+            var res = KmailInstallerService.InstallOrUpdate(_agentSettingsService);
+            RefreshKmailStatus();
+            _logger.Report(res.Success ? $"[✓] [kmail] {res.Message}" : $"[!] [kmail] {res.Message}");
+
+            MessageBox.Show(
+                this,
+                res.Message,
+                res.Success ? Lang.T(StringKeys.CommonSuccess) : Lang.T(StringKeys.CommonWarning),
+                MessageBoxButtons.OK,
+                res.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        }
+
+        private void OnCopyMcpConfigClick(object? sender, EventArgs e)
+        {
+            Clipboard.SetText(KmailInstallerService.BuildMcpConfigJson());
+            MessageBox.Show(this, Lang.T(StringKeys.SettingsAgentMcpCopied), Lang.T(StringKeys.CommonSuccess), MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private async void OnSaveSettingsClick(object? sender, EventArgs e)

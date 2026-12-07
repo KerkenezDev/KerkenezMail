@@ -12,14 +12,6 @@
     <Title>Kerkenez Mail</Title>
     <Product>Kerkenez Mail</Product>
     <Description>Local first mailing client with optional AI support</Description>
-    <Version>1.2.0</Version>
-    <FileVersion>1.2.0.0</FileVersion>
-    <AssemblyVersion>1.2.0.0</AssemblyVersion>
-
-    <!-- Strip local machine path metadata from published binaries -->
-    <Deterministic>true</Deterministic>
-    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
-    <PathMap>$(MSBuildProjectDirectory)=/_</PathMap>
 
     <!-- GC & Low-Memory Runtime Optimization -->
     <ServerGarbageCollection>false</ServerGarbageCollection>
@@ -30,9 +22,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Remove="source\**;EmailSummarizer_terminal\**" />
-    <EmbeddedResource Remove="source\**;EmailSummarizer_terminal\**" />
-    <None Remove="source\**;EmailSummarizer_terminal\**" />
+    <Compile Remove="source\**;EmailSummarizer_terminal\**;KerkenezMail.Core\**;kmail\**;tests\**" />
+    <EmbeddedResource Remove="source\**;EmailSummarizer_terminal\**;KerkenezMail.Core\**;kmail\**;tests\**" />
+    <None Remove="source\**;EmailSummarizer_terminal\**;KerkenezMail.Core\**;kmail\**;tests\**" />
   </ItemGroup>
 
   <ItemGroup>
@@ -40,8 +32,22 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="MailKit" Version="4.17.0" />
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" />
+    <ProjectReference Include="KerkenezMail.Core\KerkenezMail.Core.csproj" />
   </ItemGroup>
+
+  <Target Name="BuildAndEmbedKmail"
+          BeforeTargets="AssignTargetPaths"
+          Condition="'$(SkipEmbedKmail)' != 'true'">
+    <PropertyGroup>
+      <_KmailOutDir>$(MSBuildProjectDirectory)\obj\kmail-embed\</_KmailOutDir>
+      <_KmailExe>$(_KmailOutDir)kmail.exe</_KmailExe>
+      <_KmailNoRestore Condition="Exists('$(MSBuildProjectDirectory)\kmail\obj\project.assets.json')">--no-restore</_KmailNoRestore>
+    </PropertyGroup>
+    <Exec Command="dotnet publish &quot;$(MSBuildProjectDirectory)\kmail\kmail.csproj&quot; -c $(Configuration) -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true $(_KmailNoRestore) -o &quot;$(_KmailOutDir)&quot;" />
+    <ItemGroup>
+      <EmbeddedResource Remove="$(_KmailExe)" />
+      <EmbeddedResource Include="$(_KmailExe)" LogicalName="KerkenezMail.Embedded.kmail.exe" />
+    </ItemGroup>
+  </Target>
 
 </Project>

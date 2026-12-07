@@ -20,8 +20,10 @@ namespace KerkenezMail.Services
     public sealed class MailDatabaseService
     {
         public const string ExternalChangeEventName = @"Local\KerkenezMail_MailDb_ChangedEvent";
-        private const int CurrentSchemaVersion = 1;
+        private const int CurrentSchemaVersion = 3;
         private const int RotationBatchSize = 50;
+        private const int MaxAgentActivityRows = 2000;
+        private const int MaxSendRequestHistoryRows = 1000;
 
         private static readonly JsonSerializerOptions PayloadJsonOptions = new JsonSerializerOptions
         {
@@ -145,7 +147,7 @@ PRAGMA mmap_size = 0;";
                     userVersion = res != null && res != DBNull.Value ? Convert.ToInt32(res) : 0;
                 }
 
-                if (userVersion < CurrentSchemaVersion)
+                if (userVersion < 1)
                 {
                     // PRAGMA auto_vacuum must be configured before any tables are created in a fresh DB.
                     using (var cmd = conn.CreateCommand())
@@ -211,6 +213,92 @@ CREATE TABLE IF NOT EXISTS folder_sync_state (
 
 INSERT OR IGNORE INTO db_meta(key, value) VALUES('schema_version', '1');
 PRAGMA user_version = 1;";
+                        cmd.ExecuteNonQuery();
+                    }
+                    tx.Commit();
+                    userVersion = 1;
+                }
+
+                if (userVersion < 2)
+                {
+                    using var tx = conn.BeginTransaction();
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.Transaction = tx;
+                        cmd.CommandText = @"
+CREATE TABLE IF NOT EXISTS drafts (
+    id                TEXT PRIMARY KEY,
+    account_id        TEXT NOT NULL,
+    origin            INTEGER NOT NULL DEFAULT 0,
+    is_synced_server  INTEGER NOT NULL DEFAULT 0,
+    server_uid        INTEGER NULL,
+    server_uid_validity INTEGER NULL,
+    created_utc       INTEGER NOT NULL,
+    updated_utc       INTEGER NOT NULL,
+    key_id            INTEGER NOT NULL,
+    payload_enc       BLOB NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_drafts_updated
+    ON drafts(updated_utc DESC);
+CREATE INDEX IF NOT EXISTS idx_drafts_account
+    ON drafts(account_id);
+CREATE INDEX IF NOT EXISTS idx_drafts_key_id
+    ON drafts(key_id);
+
+CREATE TABLE IF NOT EXISTS agent_activity (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_utc INTEGER NOT NULL,
+    source        TEXT NOT NULL,
+    action        TEXT NOT NULL,
+    account_email TEXT NULL,
+    outcome       TEXT NOT NULL,
+    summary       TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_activity_ts
+    ON agent_activity(timestamp_utc DESC);
+
+INSERT OR REPLACE INTO db_meta(key, value) VALUES('schema_version', '2');
+PRAGMA user_version = 2;";
+                        cmd.ExecuteNonQuery();
+                    }
+                    tx.Commit();
+                    userVersion = 2;
+                }
+
+                if (userVersion < 3)
+                {
+                    using var tx = conn.BeginTransaction();
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.Transaction = tx;
+                        cmd.CommandText = @"
+CREATE TABLE IF NOT EXISTS send_requests (
+    id                        TEXT PRIMARY KEY,
+    account_id                TEXT NOT NULL,
+    source                    TEXT NOT NULL,
+    status                    INTEGER NOT NULL,
+    requires_ext_att_approval INTEGER NOT NULL DEFAULT 0,
+    recipient_count           INTEGER NOT NULL DEFAULT 0,
+    created_utc               INTEGER NOT NULL,
+    expires_utc               INTEGER NOT NULL,
+    resolved_utc              INTEGER NULL,
+    draft_id                  TEXT NULL,
+    result_message            TEXT NULL,
+    key_id                    INTEGER NOT NULL,
+    payload_enc               BLOB NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_send_requests_status_created
+    ON send_requests(status, created_utc ASC);
+CREATE INDEX IF NOT EXISTS idx_send_requests_created
+    ON send_requests(created_utc DESC);
+CREATE INDEX IF NOT EXISTS idx_send_requests_key_id
+    ON send_requests(key_id);
+
+INSERT OR REPLACE INTO db_meta(key, value) VALUES('schema_version', '3');
+PRAGMA user_version = 3;";
                         cmd.ExecuteNonQuery();
                     }
                     tx.Commit();
@@ -1375,69 +1463,189 @@ LIMIT @limit;";
                             }
                         }
 
-                        if (batch.Count == 0)
+                        if (batch.Count > 0)
                         {
-                            tx.Commit();
-                            return false;
-                        }
-
-                        foreach (var row in batch)
-                        {
-                            if (ct.IsCancellationRequested) break;
-
-                            string envAad = MailDbCrypto.BuildAad(row.AccountId, row.Folder, row.Uid, "env");
-                            if (!MailDbCrypto.TryDecrypt(row.EnvBlob, lease, envAad, out byte[] envPlain, out _))
+                            foreach (var row in batch)
                             {
-                                DeleteRowsByIds(conn, tx, new[] { row.RowId });
-                                continue;
-                            }
+                                if (ct.IsCancellationRequested) break;
 
-                            byte[] newEnvBlob;
-                            try
-                            {
-                                newEnvBlob = MailDbCrypto.Encrypt(envPlain, lease, envAad, compress: false);
-                            }
-                            finally
-                            {
-                                CryptographicOperations.ZeroMemory(envPlain);
-                            }
-
-                            byte[]? newBodyBlob = null;
-                            if (row.BodyBlob != null)
-                            {
-                                string bodyAad = MailDbCrypto.BuildAad(row.AccountId, row.Folder, row.Uid, "body");
-                                if (!MailDbCrypto.TryDecrypt(row.BodyBlob, lease, bodyAad, out byte[] bodyPlain, out _))
+                                string envAad = MailDbCrypto.BuildAad(row.AccountId, row.Folder, row.Uid, "env");
+                                if (!MailDbCrypto.TryDecrypt(row.EnvBlob, lease, envAad, out byte[] envPlain, out _))
                                 {
-                                    newBodyBlob = null;
+                                    DeleteRowsByIds(conn, tx, new[] { row.RowId });
+                                    continue;
                                 }
-                                else
+
+                                byte[] newEnvBlob;
+                                try
                                 {
-                                    try
+                                    newEnvBlob = MailDbCrypto.Encrypt(envPlain, lease, envAad, compress: false);
+                                }
+                                finally
+                                {
+                                    CryptographicOperations.ZeroMemory(envPlain);
+                                }
+
+                                byte[]? newBodyBlob = null;
+                                if (row.BodyBlob != null)
+                                {
+                                    string bodyAad = MailDbCrypto.BuildAad(row.AccountId, row.Folder, row.Uid, "body");
+                                    if (!MailDbCrypto.TryDecrypt(row.BodyBlob, lease, bodyAad, out byte[] bodyPlain, out _))
                                     {
-                                        newBodyBlob = MailDbCrypto.Encrypt(bodyPlain, lease, bodyAad, compress: true);
+                                        newBodyBlob = null;
                                     }
-                                    finally
+                                    else
                                     {
-                                        CryptographicOperations.ZeroMemory(bodyPlain);
+                                        try
+                                        {
+                                            newBodyBlob = MailDbCrypto.Encrypt(bodyPlain, lease, bodyAad, compress: true);
+                                        }
+                                        finally
+                                        {
+                                            CryptographicOperations.ZeroMemory(bodyPlain);
+                                        }
                                     }
                                 }
-                            }
 
-                            using var updCmd = conn.CreateCommand();
-                            updCmd.Transaction = tx;
-                            updCmd.CommandText = @"
+                                using var updCmd = conn.CreateCommand();
+                                updCmd.Transaction = tx;
+                                updCmd.CommandText = @"
 UPDATE emails
 SET key_id = @active_key_id,
     envelope_enc = @env_enc,
     body_enc = @body_enc,
     has_full_body = @has_body
 WHERE id = @id;";
-                            updCmd.Parameters.AddWithValue("@active_key_id", activeKeyId);
-                            updCmd.Parameters.AddWithValue("@env_enc", newEnvBlob);
-                            updCmd.Parameters.AddWithValue("@body_enc", (object?)newBodyBlob ?? DBNull.Value);
-                            updCmd.Parameters.AddWithValue("@has_body", newBodyBlob != null ? 1 : 0);
-                            updCmd.Parameters.AddWithValue("@id", row.RowId);
-                            updCmd.ExecuteNonQuery();
+                                updCmd.Parameters.AddWithValue("@active_key_id", activeKeyId);
+                                updCmd.Parameters.AddWithValue("@env_enc", newEnvBlob);
+                                updCmd.Parameters.AddWithValue("@body_enc", (object?)newBodyBlob ?? DBNull.Value);
+                                updCmd.Parameters.AddWithValue("@has_body", newBodyBlob != null ? 1 : 0);
+                                updCmd.Parameters.AddWithValue("@id", row.RowId);
+                                updCmd.ExecuteNonQuery();
+                                totalReencrypted++;
+                            }
+
+                            tx.Commit();
+                            return true;
+                        }
+
+                        // Rotate drafts table rows as well
+                        var draftBatch = new List<(string DraftId, string AccountId, byte[] PayloadBlob)>();
+                        using (var selDraftsCmd = conn.CreateCommand())
+                        {
+                            selDraftsCmd.Transaction = tx;
+                            selDraftsCmd.CommandText = @"
+SELECT id, account_id, payload_enc
+FROM drafts
+WHERE key_id != @active_key_id
+LIMIT @limit;";
+                            selDraftsCmd.Parameters.AddWithValue("@active_key_id", activeKeyId);
+                            selDraftsCmd.Parameters.AddWithValue("@limit", RotationBatchSize);
+
+                            using var dr = selDraftsCmd.ExecuteReader();
+                            while (dr.Read())
+                            {
+                                draftBatch.Add((dr.GetString(0), dr.GetString(1), (byte[])dr[2]));
+                            }
+                        }
+
+                        if (draftBatch.Count > 0)
+                        {
+                            foreach (var dRow in draftBatch)
+                            {
+                                if (ct.IsCancellationRequested) break;
+                                string draftAad = BuildDraftAad(dRow.DraftId, dRow.AccountId);
+                                if (!MailDbCrypto.TryDecrypt(dRow.PayloadBlob, lease, draftAad, out byte[] draftPlain, out _))
+                                {
+                                    using var delDraftCmd = conn.CreateCommand();
+                                    delDraftCmd.Transaction = tx;
+                                    delDraftCmd.CommandText = "DELETE FROM drafts WHERE id = @id;";
+                                    delDraftCmd.Parameters.AddWithValue("@id", dRow.DraftId);
+                                    delDraftCmd.ExecuteNonQuery();
+                                    continue;
+                                }
+
+                                byte[] newDraftBlob;
+                                try
+                                {
+                                    newDraftBlob = MailDbCrypto.Encrypt(draftPlain, lease, draftAad, compress: true);
+                                }
+                                finally
+                                {
+                                    CryptographicOperations.ZeroMemory(draftPlain);
+                                }
+
+                                using var updDraftCmd = conn.CreateCommand();
+                                updDraftCmd.Transaction = tx;
+                                updDraftCmd.CommandText = "UPDATE drafts SET key_id = @active_key_id, payload_enc = @payload_enc WHERE id = @id;";
+                                updDraftCmd.Parameters.AddWithValue("@active_key_id", activeKeyId);
+                                updDraftCmd.Parameters.AddWithValue("@payload_enc", newDraftBlob);
+                                updDraftCmd.Parameters.AddWithValue("@id", dRow.DraftId);
+                                updDraftCmd.ExecuteNonQuery();
+                                totalReencrypted++;
+                            }
+
+                            tx.Commit();
+                            return true;
+                        }
+
+                        // Rotate send_requests table rows as well
+                        var sendReqBatch = new List<(string ReqId, string AccountId, byte[] PayloadBlob)>();
+                        using (var selSendCmd = conn.CreateCommand())
+                        {
+                            selSendCmd.Transaction = tx;
+                            selSendCmd.CommandText = @"
+SELECT id, account_id, payload_enc
+FROM send_requests
+WHERE key_id != @active_key_id
+LIMIT @limit;";
+                            selSendCmd.Parameters.AddWithValue("@active_key_id", activeKeyId);
+                            selSendCmd.Parameters.AddWithValue("@limit", RotationBatchSize);
+
+                            using var sr = selSendCmd.ExecuteReader();
+                            while (sr.Read())
+                            {
+                                sendReqBatch.Add((sr.GetString(0), sr.GetString(1), (byte[])sr[2]));
+                            }
+                        }
+
+                        if (sendReqBatch.Count == 0)
+                        {
+                            tx.Commit();
+                            return false;
+                        }
+
+                        foreach (var sRow in sendReqBatch)
+                        {
+                            if (ct.IsCancellationRequested) break;
+                            string reqAad = BuildSendRequestAad(sRow.ReqId, sRow.AccountId);
+                            if (!MailDbCrypto.TryDecrypt(sRow.PayloadBlob, lease, reqAad, out byte[] reqPlain, out _))
+                            {
+                                using var delReqCmd = conn.CreateCommand();
+                                delReqCmd.Transaction = tx;
+                                delReqCmd.CommandText = "DELETE FROM send_requests WHERE id = @id;";
+                                delReqCmd.Parameters.AddWithValue("@id", sRow.ReqId);
+                                delReqCmd.ExecuteNonQuery();
+                                continue;
+                            }
+
+                            byte[] newReqBlob;
+                            try
+                            {
+                                newReqBlob = MailDbCrypto.Encrypt(reqPlain, lease, reqAad, compress: true);
+                            }
+                            finally
+                            {
+                                CryptographicOperations.ZeroMemory(reqPlain);
+                            }
+
+                            using var updReqCmd = conn.CreateCommand();
+                            updReqCmd.Transaction = tx;
+                            updReqCmd.CommandText = "UPDATE send_requests SET key_id = @active_key_id, payload_enc = @payload_enc WHERE id = @id;";
+                            updReqCmd.Parameters.AddWithValue("@active_key_id", activeKeyId);
+                            updReqCmd.Parameters.AddWithValue("@payload_enc", newReqBlob);
+                            updReqCmd.Parameters.AddWithValue("@id", sRow.ReqId);
+                            updReqCmd.ExecuteNonQuery();
                             totalReencrypted++;
                         }
 
@@ -1466,7 +1674,11 @@ WHERE id = @id;";
                         using (var countCmd = conn.CreateCommand())
                         {
                             countCmd.Transaction = tx;
-                            countCmd.CommandText = "SELECT COUNT(*) FROM emails WHERE key_id != @active_key_id;";
+                            countCmd.CommandText = @"
+SELECT
+    (SELECT COUNT(*) FROM emails WHERE key_id != @active_key_id) +
+    (SELECT COUNT(*) FROM drafts WHERE key_id != @active_key_id) +
+    (SELECT COUNT(*) FROM send_requests WHERE key_id != @active_key_id);";
                             countCmd.Parameters.AddWithValue("@active_key_id", currentMeta.ActiveKeyId);
                             remaining = Convert.ToInt64(countCmd.ExecuteScalar() ?? 0);
                         }
@@ -1860,6 +2072,1326 @@ LIMIT 1;";
                 pId.Value = id;
                 cmd.ExecuteNonQuery();
             }
+        }
+
+        // ==========================================
+        // Cached Email Lookup, Search & Triage Helpers
+        // ==========================================
+
+        public EmailItem? GetEmailByUid(
+            string accountId,
+            MailFolderType folder,
+            uint uid,
+            EmailAccount? account,
+            bool loadBody = true)
+        {
+            if (string.IsNullOrWhiteSpace(accountId) || uid == 0 || !File.Exists(_dbFilePath))
+            {
+                return null;
+            }
+
+            return ExecuteWithRetry(() =>
+            {
+                using var lease = _keyVault.AcquireKeyLease(createIfMissing: false);
+                if (!lease.HasKeys) return null;
+
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+SELECT id, uid_validity, date_utc, is_read, is_archived, is_mailing_list, has_newsletter_footer,
+       priority, summary_state, has_full_body, envelope_enc, body_enc
+FROM emails
+WHERE account_id = @acc AND folder = @folder AND uid = @uid
+LIMIT 1;";
+                cmd.Parameters.AddWithValue("@acc", accountId);
+                cmd.Parameters.AddWithValue("@folder", (int)folder);
+                cmd.Parameters.AddWithValue("@uid", (long)uid);
+
+                using var reader = cmd.ExecuteReader();
+                if (!reader.Read()) return null;
+
+                long rowId = reader.GetInt64(0);
+                uint uidValidity = unchecked((uint)reader.GetInt64(1));
+                long dateUtcMs = reader.GetInt64(2);
+                bool isRead = reader.GetInt64(3) != 0;
+                bool isArchived = reader.GetInt64(4) != 0;
+                bool isMailingList = reader.GetInt64(5) != 0;
+                bool hasNewsletterFooter = reader.GetInt64(6) != 0;
+                int? priority = reader.IsDBNull(7) ? null : reader.GetInt32(7);
+                var summaryState = (SummaryState)reader.GetInt32(8);
+                byte[] envBlob = (byte[])reader[10];
+                byte[]? bodyBlob = reader.IsDBNull(11) ? null : (byte[])reader[11];
+
+                string envAad = MailDbCrypto.BuildAad(accountId, folder, uid, "env");
+                if (!MailDbCrypto.TryDecrypt(envBlob, lease, envAad, out byte[] envJsonBytes, out _))
+                {
+                    return null;
+                }
+
+                EncryptedEnvelopePayload? envPayload;
+                try
+                {
+                    envPayload = JsonSerializer.Deserialize<EncryptedEnvelopePayload>(envJsonBytes, PayloadJsonOptions);
+                }
+                catch
+                {
+                    return null;
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(envJsonBytes);
+                }
+
+                if (envPayload == null) return null;
+
+                var offset = TimeSpan.FromMinutes(envPayload.DateOffsetMinutes);
+                var item = new EmailItem
+                {
+                    Id = $"{accountId}:{(int)folder}:{uid}",
+                    DbRowId = rowId,
+                    AccountId = accountId,
+                    UniqueId = uid,
+                    UidValidity = uidValidity,
+                    AccountName = account?.Name ?? envPayload.AccountName,
+                    AccountEmail = account?.Email ?? envPayload.AccountEmail,
+                    Subject = envPayload.Subject,
+                    Sender = envPayload.Sender,
+                    Date = DateTimeOffset.FromUnixTimeMilliseconds(dateUtcMs).ToOffset(offset),
+                    MessageId = envPayload.MessageId,
+                    InReplyTo = envPayload.InReplyTo,
+                    References = envPayload.References ?? new List<string>(),
+                    Summary = envPayload.Summary ?? string.Empty,
+                    ErrorMessage = envPayload.ErrorMessage,
+                    Attachments = envPayload.Attachments ?? new List<EmailAttachmentInfo>(),
+                    IsRead = isRead,
+                    IsArchived = isArchived,
+                    Folder = folder,
+                    Priority = priority,
+                    Status = summaryState == SummaryState.Summarizing ? SummaryState.Pending : summaryState,
+                    IsMailingList = isMailingList,
+                    HasNewsletterFooter = hasNewsletterFooter,
+                    IsBodyLoaded = false
+                };
+
+                if (loadBody && bodyBlob != null)
+                {
+                    string bodyAad = MailDbCrypto.BuildAad(accountId, folder, uid, "body");
+                    if (MailDbCrypto.TryDecrypt(bodyBlob, lease, bodyAad, out byte[] bodyJsonBytes, out _))
+                    {
+                        try
+                        {
+                            var bodyPayload = JsonSerializer.Deserialize<EncryptedBodyPayload>(bodyJsonBytes, PayloadJsonOptions);
+                            if (bodyPayload != null)
+                            {
+                                item.RawBody = bodyPayload.RawBody ?? string.Empty;
+                                item.HtmlBody = bodyPayload.HtmlBody;
+                                item.CleanBody = bodyPayload.CleanBody ?? string.Empty;
+                                item.DisplayBody = bodyPayload.DisplayBody ?? string.Empty;
+                                item.DisplayRtf = bodyPayload.DisplayRtf;
+                                item.ExtractedLinks = bodyPayload.ExtractedLinks ?? new List<EmailLink>();
+                                item.IsBodyLoaded = true;
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            CryptographicOperations.ZeroMemory(bodyJsonBytes);
+                        }
+                    }
+                }
+
+                return item;
+            });
+        }
+
+        public List<EmailItem> SearchCachedEmails(
+            IReadOnlyList<EmailAccount> accounts,
+            string? query = null,
+            string? sender = null,
+            string? subject = null,
+            MailFolderType? folder = null,
+            DateTimeOffset? sinceUtc = null,
+            DateTimeOffset? beforeUtc = null,
+            bool unreadOnly = false,
+            int limit = 25,
+            bool searchBodies = true)
+        {
+            var results = new List<EmailItem>();
+            if (accounts == null || accounts.Count == 0 || !File.Exists(_dbFilePath))
+            {
+                return results;
+            }
+
+            limit = Math.Clamp(limit, 1, 200);
+            var accountLookup = accounts
+                .Where(a => !string.IsNullOrWhiteSpace(a.Id))
+                .ToDictionary(a => a.Id, StringComparer.OrdinalIgnoreCase);
+
+            if (accountLookup.Count == 0) return results;
+
+            return ExecuteWithRetry(() =>
+            {
+                results.Clear();
+                using var lease = _keyVault.AcquireKeyLease(createIfMissing: false);
+                if (!lease.HasKeys) return results;
+
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+
+                var paramNames = new List<string>();
+                int idx = 0;
+                foreach (var accId in accountLookup.Keys)
+                {
+                    string p = $"@acc{idx++}";
+                    paramNames.Add(p);
+                    cmd.Parameters.AddWithValue(p, accId);
+                }
+
+                string sql = $@"
+SELECT id, account_id, folder, uid, uid_validity, date_utc, is_read, is_archived,
+       is_mailing_list, has_newsletter_footer, priority, summary_state,
+       has_full_body, envelope_enc, body_enc
+FROM emails
+WHERE account_id IN ({string.Join(",", paramNames)})";
+
+                if (folder.HasValue)
+                {
+                    sql += " AND folder = @folder";
+                    cmd.Parameters.AddWithValue("@folder", (int)folder.Value);
+                }
+
+                if (unreadOnly)
+                {
+                    sql += " AND is_read = 0";
+                }
+
+                if (sinceUtc.HasValue)
+                {
+                    sql += " AND date_utc >= @since";
+                    cmd.Parameters.AddWithValue("@since", sinceUtc.Value.ToUnixTimeMilliseconds());
+                }
+
+                if (beforeUtc.HasValue)
+                {
+                    sql += " AND date_utc <= @before";
+                    cmd.Parameters.AddWithValue("@before", beforeUtc.Value.ToUnixTimeMilliseconds());
+                }
+
+                sql += " ORDER BY date_utc DESC;";
+                cmd.CommandText = sql;
+
+                bool hasQuery = !string.IsNullOrWhiteSpace(query);
+                bool hasSender = !string.IsNullOrWhiteSpace(sender);
+                bool hasSubject = !string.IsNullOrWhiteSpace(subject);
+
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    long rowId = reader.GetInt64(0);
+                    string accountId = reader.GetString(1);
+                    var rowFolder = (MailFolderType)reader.GetInt32(2);
+                    uint uid = unchecked((uint)reader.GetInt64(3));
+                    uint uidValidity = unchecked((uint)reader.GetInt64(4));
+                    long dateUtcMs = reader.GetInt64(5);
+                    bool isRead = reader.GetInt64(6) != 0;
+                    bool isArchived = reader.GetInt64(7) != 0;
+                    bool isMailingList = reader.GetInt64(8) != 0;
+                    bool hasNewsletterFooter = reader.GetInt64(9) != 0;
+                    int? priority = reader.IsDBNull(10) ? null : reader.GetInt32(10);
+                    var summaryState = (SummaryState)reader.GetInt32(11);
+                    byte[] envBlob = (byte[])reader[13];
+                    byte[]? bodyBlob = reader.IsDBNull(14) ? null : (byte[])reader[14];
+
+                    string envAad = MailDbCrypto.BuildAad(accountId, rowFolder, uid, "env");
+                    if (!MailDbCrypto.TryDecrypt(envBlob, lease, envAad, out byte[] envJsonBytes, out _))
+                    {
+                        continue;
+                    }
+
+                    EncryptedEnvelopePayload? envPayload;
+                    try
+                    {
+                        envPayload = JsonSerializer.Deserialize<EncryptedEnvelopePayload>(envJsonBytes, PayloadJsonOptions);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(envJsonBytes);
+                    }
+
+                    if (envPayload == null) continue;
+
+                    if (hasSender && (envPayload.Sender == null || !envPayload.Sender.Contains(sender!, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    if (hasSubject && (envPayload.Subject == null || !envPayload.Subject.Contains(subject!, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    bool matchedQuery = !hasQuery ||
+                        (!string.IsNullOrEmpty(envPayload.Subject) && envPayload.Subject.Contains(query!, StringComparison.OrdinalIgnoreCase)) ||
+                        (!string.IsNullOrEmpty(envPayload.Sender) && envPayload.Sender.Contains(query!, StringComparison.OrdinalIgnoreCase)) ||
+                        (!string.IsNullOrEmpty(envPayload.Summary) && envPayload.Summary.Contains(query!, StringComparison.OrdinalIgnoreCase));
+
+                    if (!matchedQuery && hasQuery && searchBodies && bodyBlob != null)
+                    {
+                        string bodyAad = MailDbCrypto.BuildAad(accountId, rowFolder, uid, "body");
+                        if (MailDbCrypto.TryDecrypt(bodyBlob, lease, bodyAad, out byte[] bodyJsonBytes, out _))
+                        {
+                            try
+                            {
+                                var bodyPayload = JsonSerializer.Deserialize<EncryptedBodyPayload>(bodyJsonBytes, PayloadJsonOptions);
+                                if (bodyPayload != null)
+                                {
+                                    matchedQuery =
+                                        (!string.IsNullOrEmpty(bodyPayload.CleanBody) && bodyPayload.CleanBody.Contains(query!, StringComparison.OrdinalIgnoreCase)) ||
+                                        (!string.IsNullOrEmpty(bodyPayload.RawBody) && bodyPayload.RawBody.Contains(query!, StringComparison.OrdinalIgnoreCase));
+                                }
+                            }
+                            catch { }
+                            finally
+                            {
+                                CryptographicOperations.ZeroMemory(bodyJsonBytes);
+                            }
+                        }
+                    }
+
+                    if (!matchedQuery) continue;
+
+                    accountLookup.TryGetValue(accountId, out var acc);
+                    var offset = TimeSpan.FromMinutes(envPayload.DateOffsetMinutes);
+
+                    results.Add(new EmailItem
+                    {
+                        Id = $"{accountId}:{(int)rowFolder}:{uid}",
+                        DbRowId = rowId,
+                        AccountId = accountId,
+                        UniqueId = uid,
+                        UidValidity = uidValidity,
+                        AccountName = acc?.Name ?? envPayload.AccountName,
+                        AccountEmail = acc?.Email ?? envPayload.AccountEmail,
+                        Subject = envPayload.Subject ?? string.Empty,
+                        Sender = envPayload.Sender ?? string.Empty,
+                        Date = DateTimeOffset.FromUnixTimeMilliseconds(dateUtcMs).ToOffset(offset),
+                        MessageId = envPayload.MessageId,
+                        InReplyTo = envPayload.InReplyTo,
+                        References = envPayload.References ?? new List<string>(),
+                        Summary = envPayload.Summary ?? string.Empty,
+                        ErrorMessage = envPayload.ErrorMessage,
+                        Attachments = envPayload.Attachments ?? new List<EmailAttachmentInfo>(),
+                        IsRead = isRead,
+                        IsArchived = isArchived,
+                        Folder = rowFolder,
+                        Priority = priority,
+                        Status = summaryState == SummaryState.Summarizing ? SummaryState.Pending : summaryState,
+                        IsMailingList = isMailingList,
+                        HasNewsletterFooter = hasNewsletterFooter,
+                        IsBodyLoaded = false
+                    });
+
+                    if (results.Count >= limit) break;
+                }
+
+                return results;
+            });
+        }
+
+        public void UpdateEmailReadStatus(string accountId, MailFolderType folder, IEnumerable<uint> uids, bool isRead)
+        {
+            if (string.IsNullOrWhiteSpace(accountId) || uids == null || !File.Exists(_dbFilePath)) return;
+            var uidList = uids.Where(u => u > 0).Distinct().ToList();
+            if (uidList.Count == 0) return;
+
+            ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var tx = conn.BeginTransaction();
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
+UPDATE emails
+SET is_read = @is_read
+WHERE account_id = @acc AND folder = @folder AND uid = @uid;";
+                cmd.Parameters.AddWithValue("@is_read", isRead ? 1 : 0);
+                cmd.Parameters.AddWithValue("@acc", accountId);
+                cmd.Parameters.AddWithValue("@folder", (int)folder);
+                var pUid = cmd.Parameters.Add("@uid", SqliteType.Integer);
+
+                foreach (uint uid in uidList)
+                {
+                    pUid.Value = (long)uid;
+                    cmd.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+            });
+        }
+
+        // ==========================================
+        // Encrypted Drafts CRUD
+        // ==========================================
+
+        private static string BuildDraftAad(string draftId, string accountId) => $"draft|{draftId}|{accountId}";
+
+        public List<MailDraft> ListDrafts(string? accountId = null, DraftOrigin? originFilter = null)
+        {
+            var drafts = new List<MailDraft>();
+            if (!File.Exists(_dbFilePath)) return drafts;
+
+            return ExecuteWithRetry(() =>
+            {
+                drafts.Clear();
+                using var lease = _keyVault.AcquireKeyLease(createIfMissing: false);
+                if (!lease.HasKeys) return drafts;
+
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+
+                string sql = @"
+SELECT id, account_id, origin, is_synced_server, server_uid, server_uid_validity,
+       created_utc, updated_utc, payload_enc
+FROM drafts
+WHERE 1 = 1";
+
+                if (!string.IsNullOrWhiteSpace(accountId))
+                {
+                    sql += " AND account_id = @acc";
+                    cmd.Parameters.AddWithValue("@acc", accountId);
+                }
+
+                if (originFilter.HasValue)
+                {
+                    sql += " AND origin = @origin";
+                    cmd.Parameters.AddWithValue("@origin", (int)originFilter.Value);
+                }
+
+                sql += " ORDER BY updated_utc DESC;";
+                cmd.CommandText = sql;
+
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var draft = ReadDraftFromReader(reader, lease);
+                    if (draft != null)
+                    {
+                        drafts.Add(draft);
+                    }
+                }
+
+                return drafts;
+            });
+        }
+
+        public MailDraft? GetDraft(string draftId)
+        {
+            if (string.IsNullOrWhiteSpace(draftId) || !File.Exists(_dbFilePath)) return null;
+
+            return ExecuteWithRetry(() =>
+            {
+                using var lease = _keyVault.AcquireKeyLease(createIfMissing: false);
+                if (!lease.HasKeys) return null;
+
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+SELECT id, account_id, origin, is_synced_server, server_uid, server_uid_validity,
+       created_utc, updated_utc, payload_enc
+FROM drafts
+WHERE id = @id
+LIMIT 1;";
+                cmd.Parameters.AddWithValue("@id", draftId.Trim());
+
+                using var reader = cmd.ExecuteReader();
+                if (!reader.Read()) return null;
+
+                return ReadDraftFromReader(reader, lease);
+            });
+        }
+
+        public void UpsertDraft(MailDraft draft)
+        {
+            if (draft == null) throw new ArgumentNullException(nameof(draft));
+            if (string.IsNullOrWhiteSpace(draft.Id)) draft.Id = Guid.NewGuid().ToString("N");
+            if (draft.CreatedUtc == default) draft.CreatedUtc = DateTimeOffset.UtcNow;
+            draft.UpdatedUtc = DateTimeOffset.UtcNow;
+
+            ExecuteWithRetry(() =>
+            {
+                using var lease = _keyVault.AcquireKeyLease(createIfMissing: true);
+                using var conn = OpenConnection();
+                using var tx = conn.BeginTransaction();
+
+                var payload = new EncryptedDraftPayload
+                {
+                    AccountName = draft.AccountName ?? string.Empty,
+                    AccountEmail = draft.AccountEmail ?? string.Empty,
+                    CreatedBy = string.IsNullOrWhiteSpace(draft.CreatedBy) ? "ui" : draft.CreatedBy,
+                    To = draft.To ?? string.Empty,
+                    Cc = draft.Cc ?? string.Empty,
+                    Bcc = draft.Bcc ?? string.Empty,
+                    Subject = draft.Subject ?? string.Empty,
+                    BodyMarkdown = draft.BodyMarkdown ?? string.Empty,
+                    InReplyTo = draft.InReplyTo,
+                    References = draft.References != null && draft.References.Count > 0 ? draft.References : null,
+                    AttachmentPaths = draft.AttachmentPaths != null && draft.AttachmentPaths.Count > 0 ? draft.AttachmentPaths : null,
+                    IsReply = draft.IsReply,
+                    SendAsPlaintextOnly = draft.SendAsPlaintextOnly,
+                    SourceEmailUid = draft.SourceEmailUid,
+                    SourceEmailFolder = draft.SourceEmailFolder.HasValue ? (int)draft.SourceEmailFolder.Value : null
+                };
+
+                byte[] utf8 = JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJsonOptions);
+                byte[] payloadEnc;
+                try
+                {
+                    string aad = BuildDraftAad(draft.Id, draft.AccountId);
+                    payloadEnc = MailDbCrypto.Encrypt(utf8, lease, aad, compress: true);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(utf8);
+                }
+
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
+INSERT INTO drafts (
+    id, account_id, origin, is_synced_server, server_uid, server_uid_validity,
+    created_utc, updated_utc, key_id, payload_enc
+) VALUES (
+    @id, @acc, @origin, @synced, @suid, @suidv,
+    @created, @updated, @key_id, @payload
+)
+ON CONFLICT(id) DO UPDATE SET
+    account_id = excluded.account_id,
+    origin = excluded.origin,
+    is_synced_server = excluded.is_synced_server,
+    server_uid = excluded.server_uid,
+    server_uid_validity = excluded.server_uid_validity,
+    updated_utc = excluded.updated_utc,
+    key_id = excluded.key_id,
+    payload_enc = excluded.payload_enc;";
+
+                cmd.Parameters.AddWithValue("@id", draft.Id);
+                cmd.Parameters.AddWithValue("@acc", draft.AccountId ?? string.Empty);
+                cmd.Parameters.AddWithValue("@origin", (int)draft.Origin);
+                cmd.Parameters.AddWithValue("@synced", draft.IsSyncedToServer ? 1 : 0);
+                cmd.Parameters.AddWithValue("@suid", draft.ServerUid.HasValue ? (long)draft.ServerUid.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("@suidv", draft.ServerUidValidity.HasValue ? (long)draft.ServerUidValidity.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("@created", draft.CreatedUtc.ToUnixTimeMilliseconds());
+                cmd.Parameters.AddWithValue("@updated", draft.UpdatedUtc.ToUnixTimeMilliseconds());
+                cmd.Parameters.AddWithValue("@key_id", lease.ActiveKeyId);
+                cmd.Parameters.AddWithValue("@payload", payloadEnc);
+                cmd.ExecuteNonQuery();
+
+                tx.Commit();
+            });
+        }
+
+        public bool DeleteDraft(string draftId)
+        {
+            if (string.IsNullOrWhiteSpace(draftId) || !File.Exists(_dbFilePath)) return false;
+
+            return ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "DELETE FROM drafts WHERE id = @id;";
+                cmd.Parameters.AddWithValue("@id", draftId.Trim());
+                return cmd.ExecuteNonQuery() > 0;
+            });
+        }
+
+        private static MailDraft? ReadDraftFromReader(SqliteDataReader reader, MailDbKeyLease lease)
+        {
+            string id = reader.GetString(0);
+            string accountId = reader.GetString(1);
+            var origin = (DraftOrigin)reader.GetInt32(2);
+            bool isSyncedServer = reader.GetInt64(3) != 0;
+            uint? serverUid = reader.IsDBNull(4) ? null : unchecked((uint)reader.GetInt64(4));
+            uint? serverUidValidity = reader.IsDBNull(5) ? null : unchecked((uint)reader.GetInt64(5));
+            long createdMs = reader.GetInt64(6);
+            long updatedMs = reader.GetInt64(7);
+            byte[] payloadBlob = (byte[])reader[8];
+
+            string aad = BuildDraftAad(id, accountId);
+            if (!MailDbCrypto.TryDecrypt(payloadBlob, lease, aad, out byte[] jsonBytes, out _))
+            {
+                return null;
+            }
+
+            EncryptedDraftPayload? payload;
+            try
+            {
+                payload = JsonSerializer.Deserialize<EncryptedDraftPayload>(jsonBytes, PayloadJsonOptions);
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(jsonBytes);
+            }
+
+            if (payload == null) return null;
+
+            return new MailDraft
+            {
+                Id = id,
+                AccountId = accountId,
+                AccountName = payload.AccountName ?? string.Empty,
+                AccountEmail = payload.AccountEmail ?? string.Empty,
+                Origin = origin,
+                CreatedBy = payload.CreatedBy ?? "ui",
+                To = payload.To ?? string.Empty,
+                Cc = payload.Cc ?? string.Empty,
+                Bcc = payload.Bcc ?? string.Empty,
+                Subject = payload.Subject ?? string.Empty,
+                BodyMarkdown = payload.BodyMarkdown ?? string.Empty,
+                InReplyTo = payload.InReplyTo,
+                References = payload.References ?? new List<string>(),
+                AttachmentPaths = payload.AttachmentPaths ?? new List<string>(),
+                IsReply = payload.IsReply,
+                SendAsPlaintextOnly = payload.SendAsPlaintextOnly,
+                SourceEmailUid = payload.SourceEmailUid,
+                SourceEmailFolder = payload.SourceEmailFolder.HasValue ? (MailFolderType)payload.SourceEmailFolder.Value : null,
+                IsSyncedToServer = isSyncedServer,
+                ServerUid = serverUid,
+                ServerUidValidity = serverUidValidity,
+                CreatedUtc = DateTimeOffset.FromUnixTimeMilliseconds(createdMs),
+                UpdatedUtc = DateTimeOffset.FromUnixTimeMilliseconds(updatedMs)
+            };
+        }
+
+        // ==========================================
+        // Agent Activity Audit Trail
+        // ==========================================
+
+        public void LogAgentActivity(string source, string action, string? accountEmail, string outcome, string summary)
+        {
+            try
+            {
+                ExecuteWithRetry(() =>
+                {
+                    using var conn = OpenConnection();
+                    using var tx = conn.BeginTransaction();
+
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.Transaction = tx;
+                        cmd.CommandText = @"
+INSERT INTO agent_activity (timestamp_utc, source, action, account_email, outcome, summary)
+VALUES (@ts, @source, @action, @acc, @outcome, @summary);";
+                        cmd.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                        cmd.Parameters.AddWithValue("@source", source ?? "cli");
+                        cmd.Parameters.AddWithValue("@action", action ?? string.Empty);
+                        cmd.Parameters.AddWithValue("@acc", (object?)accountEmail ?? DBNull.Value);
+                        cmd.Parameters.AddWithValue("@outcome", outcome ?? "allowed");
+                        cmd.Parameters.AddWithValue("@summary", summary ?? string.Empty);
+                        cmd.ExecuteNonQuery();
+                    }
+
+                    using (var trimCmd = conn.CreateCommand())
+                    {
+                        trimCmd.Transaction = tx;
+                        trimCmd.CommandText = @"
+DELETE FROM agent_activity
+WHERE id NOT IN (
+    SELECT id FROM agent_activity ORDER BY id DESC LIMIT @max_rows
+);";
+                        trimCmd.Parameters.AddWithValue("@max_rows", MaxAgentActivityRows);
+                        trimCmd.ExecuteNonQuery();
+                    }
+
+                    tx.Commit();
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[MailDatabaseService] LogAgentActivity error: {ex.Message}");
+            }
+        }
+
+        public List<AgentActivityEntry> GetRecentAgentActivity(int limit = 200)
+        {
+            var entries = new List<AgentActivityEntry>();
+            if (!File.Exists(_dbFilePath)) return entries;
+
+            limit = Math.Clamp(limit, 1, MaxAgentActivityRows);
+
+            return ExecuteWithRetry(() =>
+            {
+                entries.Clear();
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+SELECT id, timestamp_utc, source, action, account_email, outcome, summary
+FROM agent_activity
+ORDER BY id DESC
+LIMIT @limit;";
+                cmd.Parameters.AddWithValue("@limit", limit);
+
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    entries.Add(new AgentActivityEntry
+                    {
+                        Id = reader.GetInt64(0),
+                        TimestampUtc = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(1)),
+                        Source = reader.GetString(2),
+                        Action = reader.GetString(3),
+                        AccountEmail = reader.IsDBNull(4) ? null : reader.GetString(4),
+                        Outcome = reader.GetString(5),
+                        Summary = reader.GetString(6)
+                    });
+                }
+
+                return entries;
+            });
+        }
+
+        public void ClearAgentActivity()
+        {
+            if (!File.Exists(_dbFilePath)) return;
+
+            ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "DELETE FROM agent_activity;";
+                cmd.ExecuteNonQuery();
+            });
+        }
+
+        // ==========================================
+        // db_meta & V2 Send Approval Queue
+        // ==========================================
+
+        public static string SendDoneEventName(string requestId) => $@"Local\KerkenezMail_SendDone_{requestId}";
+
+        public static void SignalSendRequestDone(string requestId)
+        {
+            if (string.IsNullOrWhiteSpace(requestId)) return;
+            try
+            {
+                if (EventWaitHandle.TryOpenExisting(SendDoneEventName(requestId), out var evt))
+                {
+                    using (evt)
+                    {
+                        evt.Set();
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public string? GetDbMeta(string key)
+        {
+            if (string.IsNullOrWhiteSpace(key) || !File.Exists(_dbFilePath)) return null;
+
+            return ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT value FROM db_meta WHERE key = @key LIMIT 1;";
+                cmd.Parameters.AddWithValue("@key", key);
+                object? res = cmd.ExecuteScalar();
+                return res != null && res != DBNull.Value ? Convert.ToString(res) : null;
+            });
+        }
+
+        public void SetDbMeta(string key, string? value)
+        {
+            if (string.IsNullOrWhiteSpace(key)) return;
+
+            ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                if (value == null)
+                {
+                    cmd.CommandText = "DELETE FROM db_meta WHERE key = @key;";
+                    cmd.Parameters.AddWithValue("@key", key);
+                }
+                else
+                {
+                    cmd.CommandText = "INSERT OR REPLACE INTO db_meta(key, value) VALUES(@key, @val);";
+                    cmd.Parameters.AddWithValue("@key", key);
+                    cmd.Parameters.AddWithValue("@val", value);
+                }
+                cmd.ExecuteNonQuery();
+            });
+        }
+
+        public DateTimeOffset? GetAgentSendPausedUntilUtc()
+        {
+            string? raw = GetDbMeta("agent_send_paused_until_utc");
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            if (long.TryParse(raw, out long ms))
+            {
+                return DateTimeOffset.FromUnixTimeMilliseconds(ms);
+            }
+            if (DateTimeOffset.TryParse(raw, out var dto))
+            {
+                return dto.ToUniversalTime();
+            }
+            return null;
+        }
+
+        public void ClearAgentSendPause()
+        {
+            SetDbMeta("agent_send_paused_until_utc", null);
+        }
+
+        private static string BuildSendRequestAad(string requestId, string accountId) => $"sendreq|{requestId}|{accountId}";
+
+        public void InsertSendRequest(AgentSendRequest req)
+        {
+            if (req == null) throw new ArgumentNullException(nameof(req));
+            if (string.IsNullOrWhiteSpace(req.Id)) req.Id = Guid.NewGuid().ToString("N");
+            if (req.CreatedUtc == default) req.CreatedUtc = DateTimeOffset.UtcNow;
+            if (req.ExpiresUtc == default) req.ExpiresUtc = req.CreatedUtc.AddMinutes(2);
+
+            ExecuteWithRetry(() =>
+            {
+                using var lease = _keyVault.AcquireKeyLease(createIfMissing: true);
+                using var conn = OpenConnection();
+                using var tx = conn.BeginTransaction();
+
+                var payload = new EncryptedSendRequestPayload
+                {
+                    AccountName = req.AccountName ?? string.Empty,
+                    AccountEmail = req.AccountEmail ?? string.Empty,
+                    To = req.To ?? string.Empty,
+                    Cc = req.Cc ?? string.Empty,
+                    Bcc = req.Bcc ?? string.Empty,
+                    Subject = req.Subject ?? string.Empty,
+                    BodyMarkdown = req.BodyMarkdown ?? string.Empty,
+                    InReplyTo = req.InReplyTo,
+                    References = req.References != null && req.References.Count > 0 ? req.References : null,
+                    IsReply = req.IsReply,
+                    SendAsPlaintextOnly = req.SendAsPlaintextOnly,
+                    Attachments = req.Attachments != null && req.Attachments.Count > 0 ? req.Attachments : null,
+                    SourceDraftId = req.SourceDraftId
+                };
+
+                byte[] utf8 = JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJsonOptions);
+                byte[] payloadEnc;
+                try
+                {
+                    payloadEnc = MailDbCrypto.Encrypt(utf8, lease, BuildSendRequestAad(req.Id, req.AccountId), compress: true);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(utf8);
+                }
+
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = @"
+INSERT INTO send_requests (
+    id, account_id, source, status, requires_ext_att_approval, recipient_count,
+    created_utc, expires_utc, resolved_utc, draft_id, result_message, key_id, payload_enc
+) VALUES (
+    @id, @acc, @source, @status, @ext_att, @rec_cnt,
+    @created, @expires, @resolved, @draft_id, @msg, @key_id, @payload
+);";
+                    cmd.Parameters.AddWithValue("@id", req.Id);
+                    cmd.Parameters.AddWithValue("@acc", req.AccountId ?? string.Empty);
+                    cmd.Parameters.AddWithValue("@source", req.Source ?? "mcp");
+                    cmd.Parameters.AddWithValue("@status", (int)req.Status);
+                    cmd.Parameters.AddWithValue("@ext_att", req.RequiresExternalAttachmentApproval ? 1 : 0);
+                    cmd.Parameters.AddWithValue("@rec_cnt", req.RecipientCount);
+                    cmd.Parameters.AddWithValue("@created", req.CreatedUtc.ToUnixTimeMilliseconds());
+                    cmd.Parameters.AddWithValue("@expires", req.ExpiresUtc.ToUnixTimeMilliseconds());
+                    cmd.Parameters.AddWithValue("@resolved", req.ResolvedUtc.HasValue ? req.ResolvedUtc.Value.ToUnixTimeMilliseconds() : DBNull.Value);
+                    cmd.Parameters.AddWithValue("@draft_id", (object?)req.SavedDraftId ?? DBNull.Value);
+                    cmd.Parameters.AddWithValue("@msg", (object?)req.ResultMessage ?? DBNull.Value);
+                    cmd.Parameters.AddWithValue("@key_id", lease.ActiveKeyId);
+                    cmd.Parameters.AddWithValue("@payload", payloadEnc);
+                    cmd.ExecuteNonQuery();
+                }
+
+                // Prune terminal send_requests past MaxSendRequestHistoryRows
+                using (var pruneCmd = conn.CreateCommand())
+                {
+                    pruneCmd.Transaction = tx;
+                    pruneCmd.CommandText = @"
+DELETE FROM send_requests
+WHERE status != 0 AND id NOT IN (
+    SELECT id FROM send_requests ORDER BY created_utc DESC LIMIT @max_rows
+);";
+                    pruneCmd.Parameters.AddWithValue("@max_rows", MaxSendRequestHistoryRows);
+                    pruneCmd.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+            });
+        }
+
+        public AgentSendRequest? GetSendRequest(string requestId)
+        {
+            if (string.IsNullOrWhiteSpace(requestId) || !File.Exists(_dbFilePath)) return null;
+
+            return ExecuteWithRetry(() =>
+            {
+                using var lease = _keyVault.AcquireKeyLease(createIfMissing: false);
+                if (!lease.HasKeys) return null;
+
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+SELECT id, account_id, source, status, requires_ext_att_approval, recipient_count,
+       created_utc, expires_utc, resolved_utc, draft_id, result_message, payload_enc
+FROM send_requests
+WHERE id = @id
+LIMIT 1;";
+                cmd.Parameters.AddWithValue("@id", requestId.Trim());
+
+                using var reader = cmd.ExecuteReader();
+                if (!reader.Read()) return null;
+
+                return ReadSendRequestFromReader(reader, lease);
+            });
+        }
+
+        public List<AgentSendRequest> GetPendingSendRequests()
+        {
+            var list = new List<AgentSendRequest>();
+            if (!File.Exists(_dbFilePath)) return list;
+
+            return ExecuteWithRetry(() =>
+            {
+                list.Clear();
+                using var lease = _keyVault.AcquireKeyLease(createIfMissing: false);
+                if (!lease.HasKeys) return list;
+
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+SELECT id, account_id, source, status, requires_ext_att_approval, recipient_count,
+       created_utc, expires_utc, resolved_utc, draft_id, result_message, payload_enc
+FROM send_requests
+WHERE status = @pending
+ORDER BY created_utc ASC;";
+                cmd.Parameters.AddWithValue("@pending", (int)SendRequestStatus.PendingApproval);
+
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var req = ReadSendRequestFromReader(reader, lease);
+                    if (req != null) list.Add(req);
+                }
+                return list;
+            });
+        }
+
+        public int CountPendingSendRequests()
+        {
+            if (!File.Exists(_dbFilePath)) return 0;
+
+            return ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(*) FROM send_requests WHERE status = @pending;";
+                cmd.Parameters.AddWithValue("@pending", (int)SendRequestStatus.PendingApproval);
+                return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
+            });
+        }
+
+        public int CountSentRequestsSince(DateTimeOffset sinceUtc)
+        {
+            if (!File.Exists(_dbFilePath)) return 0;
+
+            return ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+SELECT COUNT(*) FROM send_requests
+WHERE created_utc >= @since AND status IN (1, 2, 8);";
+                cmd.Parameters.AddWithValue("@since", sinceUtc.ToUnixTimeMilliseconds());
+                return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
+            });
+        }
+
+        public bool TryClaimSendRequestForSending(string requestId, DateTimeOffset nowUtc)
+        {
+            if (string.IsNullOrWhiteSpace(requestId) || !File.Exists(_dbFilePath)) return false;
+
+            return ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+UPDATE send_requests
+SET status = @sending
+WHERE id = @id AND status = @pending AND expires_utc > @now;";
+                cmd.Parameters.AddWithValue("@sending", (int)SendRequestStatus.ApprovedSending);
+                cmd.Parameters.AddWithValue("@pending", (int)SendRequestStatus.PendingApproval);
+                cmd.Parameters.AddWithValue("@id", requestId.Trim());
+                cmd.Parameters.AddWithValue("@now", nowUtc.ToUnixTimeMilliseconds());
+                return cmd.ExecuteNonQuery() == 1;
+            });
+        }
+
+        public void UpdateSendRequestResolution(
+            string requestId,
+            SendRequestStatus status,
+            string? resultMessage,
+            string? savedDraftId = null)
+        {
+            if (string.IsNullOrWhiteSpace(requestId) || !File.Exists(_dbFilePath)) return;
+
+            ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+UPDATE send_requests
+SET status = @status,
+    resolved_utc = @resolved,
+    result_message = @msg,
+    draft_id = COALESCE(@draft_id, draft_id)
+WHERE id = @id;";
+                cmd.Parameters.AddWithValue("@status", (int)status);
+                cmd.Parameters.AddWithValue("@resolved", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                cmd.Parameters.AddWithValue("@msg", (object?)resultMessage ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@draft_id", (object?)savedDraftId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@id", requestId.Trim());
+                cmd.ExecuteNonQuery();
+            });
+        }
+
+        public int ExpireStalePendingSendRequests(DateTimeOffset nowUtc)
+        {
+            if (!File.Exists(_dbFilePath)) return 0;
+
+            var expiredIds = new List<string>();
+            int count = ExecuteWithRetry(() =>
+            {
+                using var lease = _keyVault.AcquireKeyLease(createIfMissing: false);
+                if (!lease.HasKeys) return 0;
+
+                using var conn = OpenConnection();
+                using var tx = conn.BeginTransaction();
+
+                var stale = new List<AgentSendRequest>();
+                using (var selCmd = conn.CreateCommand())
+                {
+                    selCmd.Transaction = tx;
+                    selCmd.CommandText = @"
+SELECT id, account_id, source, status, requires_ext_att_approval, recipient_count,
+       created_utc, expires_utc, resolved_utc, draft_id, result_message, payload_enc
+FROM send_requests
+WHERE status = @pending AND expires_utc <= @now;";
+                    selCmd.Parameters.AddWithValue("@pending", (int)SendRequestStatus.PendingApproval);
+                    selCmd.Parameters.AddWithValue("@now", nowUtc.ToUnixTimeMilliseconds());
+
+                    using var r = selCmd.ExecuteReader();
+                    while (r.Read())
+                    {
+                        var req = ReadSendRequestFromReader(r, lease);
+                        if (req != null) stale.Add(req);
+                    }
+                }
+
+                if (stale.Count == 0)
+                {
+                    tx.Commit();
+                    return 0;
+                }
+
+                foreach (var req in stale)
+                {
+                    var draft = BuildAgentDraftFromSendRequest(req, "kmail-timeout");
+                    UpsertDraftInternal(conn, tx, lease, draft);
+
+                    using (var updCmd = conn.CreateCommand())
+                    {
+                        updCmd.Transaction = tx;
+                        updCmd.CommandText = @"
+UPDATE send_requests
+SET status = @status,
+    resolved_utc = @resolved,
+    draft_id = @draft_id,
+    result_message = @msg
+WHERE id = @id;";
+                        updCmd.Parameters.AddWithValue("@status", (int)SendRequestStatus.TimedOut);
+                        updCmd.Parameters.AddWithValue("@resolved", nowUtc.ToUnixTimeMilliseconds());
+                        updCmd.Parameters.AddWithValue("@draft_id", draft.Id);
+                        updCmd.Parameters.AddWithValue("@msg", "Approval timed out; saved as an agent draft for review.");
+                        updCmd.Parameters.AddWithValue("@id", req.Id);
+                        updCmd.ExecuteNonQuery();
+                    }
+
+                    using (var actCmd = conn.CreateCommand())
+                    {
+                        actCmd.Transaction = tx;
+                        actCmd.CommandText = @"
+INSERT INTO agent_activity (timestamp_utc, source, action, account_email, outcome, summary)
+VALUES (@ts, @source, 'send_timeout', @acc, 'denied', @summary);";
+                        actCmd.Parameters.AddWithValue("@ts", nowUtc.ToUnixTimeMilliseconds());
+                        actCmd.Parameters.AddWithValue("@source", req.Source);
+                        actCmd.Parameters.AddWithValue("@acc", (object?)req.AccountEmail ?? DBNull.Value);
+                        actCmd.Parameters.AddWithValue("@summary", $"Send request {req.Id} timed out; saved draft {draft.Id}");
+                        actCmd.ExecuteNonQuery();
+                    }
+
+                    expiredIds.Add(req.Id);
+                }
+
+                tx.Commit();
+                return stale.Count;
+            });
+
+            if (count > 0)
+            {
+                SignalExternalChange();
+                foreach (var id in expiredIds)
+                {
+                    SignalSendRequestDone(id);
+                }
+            }
+
+            return count;
+        }
+
+        public List<string> RejectAllPendingSendRequestsAndPause(TimeSpan pauseDuration, string reason)
+        {
+            var rejectedIds = new List<string>();
+            if (!File.Exists(_dbFilePath)) return rejectedIds;
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset pausedUntil = now.Add(pauseDuration);
+
+            ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var tx = conn.BeginTransaction();
+
+                using (var selCmd = conn.CreateCommand())
+                {
+                    selCmd.Transaction = tx;
+                    selCmd.CommandText = "SELECT id FROM send_requests WHERE status = @pending;";
+                    selCmd.Parameters.AddWithValue("@pending", (int)SendRequestStatus.PendingApproval);
+                    using var r = selCmd.ExecuteReader();
+                    while (r.Read())
+                    {
+                        rejectedIds.Add(r.GetString(0));
+                    }
+                }
+
+                using (var updCmd = conn.CreateCommand())
+                {
+                    updCmd.Transaction = tx;
+                    updCmd.CommandText = @"
+UPDATE send_requests
+SET status = @rejected,
+    resolved_utc = @resolved,
+    result_message = @msg
+WHERE status = @pending;";
+                    updCmd.Parameters.AddWithValue("@rejected", (int)SendRequestStatus.Rejected);
+                    updCmd.Parameters.AddWithValue("@pending", (int)SendRequestStatus.PendingApproval);
+                    updCmd.Parameters.AddWithValue("@resolved", now.ToUnixTimeMilliseconds());
+                    updCmd.Parameters.AddWithValue("@msg", reason);
+                    updCmd.ExecuteNonQuery();
+                }
+
+                using (var metaCmd = conn.CreateCommand())
+                {
+                    metaCmd.Transaction = tx;
+                    metaCmd.CommandText = "INSERT OR REPLACE INTO db_meta(key, value) VALUES('agent_send_paused_until_utc', @val);";
+                    metaCmd.Parameters.AddWithValue("@val", pausedUntil.ToUnixTimeMilliseconds().ToString());
+                    metaCmd.ExecuteNonQuery();
+                }
+
+                using (var actCmd = conn.CreateCommand())
+                {
+                    actCmd.Transaction = tx;
+                    actCmd.CommandText = @"
+INSERT INTO agent_activity (timestamp_utc, source, action, account_email, outcome, summary)
+VALUES (@ts, 'ui', 'reject_all_pause', NULL, 'denied', @summary);";
+                    actCmd.Parameters.AddWithValue("@ts", now.ToUnixTimeMilliseconds());
+                    actCmd.Parameters.AddWithValue("@summary", $"Rejected {rejectedIds.Count} pending send(s) and paused agent sending until {pausedUntil.LocalDateTime:HH:mm:ss}");
+                    actCmd.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+            });
+
+            SignalExternalChange();
+            foreach (var id in rejectedIds)
+            {
+                SignalSendRequestDone(id);
+            }
+
+            return rejectedIds;
+        }
+
+        public static MailDraft BuildAgentDraftFromSendRequest(AgentSendRequest req, string createdBy)
+        {
+            return new MailDraft
+            {
+                Id = !string.IsNullOrWhiteSpace(req.SourceDraftId) ? req.SourceDraftId : Guid.NewGuid().ToString("N"),
+                AccountId = req.AccountId,
+                AccountName = req.AccountName,
+                AccountEmail = req.AccountEmail,
+                Origin = DraftOrigin.Agent,
+                CreatedBy = createdBy,
+                To = req.To,
+                Cc = req.Cc,
+                Bcc = req.Bcc,
+                Subject = req.Subject,
+                BodyMarkdown = req.BodyMarkdown,
+                InReplyTo = req.InReplyTo,
+                References = req.References != null ? new List<string>(req.References) : new List<string>(),
+                AttachmentPaths = req.Attachments != null ? req.Attachments.Select(a => a.FilePath).ToList() : new List<string>(),
+                IsReply = req.IsReply,
+                SendAsPlaintextOnly = req.SendAsPlaintextOnly
+            };
+        }
+
+        private void UpsertDraftInternal(SqliteConnection conn, SqliteTransaction tx, MailDbKeyLease lease, MailDraft draft)
+        {
+            if (string.IsNullOrWhiteSpace(draft.Id)) draft.Id = Guid.NewGuid().ToString("N");
+            if (draft.CreatedUtc == default) draft.CreatedUtc = DateTimeOffset.UtcNow;
+            draft.UpdatedUtc = DateTimeOffset.UtcNow;
+
+            var payload = new EncryptedDraftPayload
+            {
+                AccountName = draft.AccountName ?? string.Empty,
+                AccountEmail = draft.AccountEmail ?? string.Empty,
+                CreatedBy = string.IsNullOrWhiteSpace(draft.CreatedBy) ? "ui" : draft.CreatedBy,
+                To = draft.To ?? string.Empty,
+                Cc = draft.Cc ?? string.Empty,
+                Bcc = draft.Bcc ?? string.Empty,
+                Subject = draft.Subject ?? string.Empty,
+                BodyMarkdown = draft.BodyMarkdown ?? string.Empty,
+                InReplyTo = draft.InReplyTo,
+                References = draft.References != null && draft.References.Count > 0 ? draft.References : null,
+                AttachmentPaths = draft.AttachmentPaths != null && draft.AttachmentPaths.Count > 0 ? draft.AttachmentPaths : null,
+                IsReply = draft.IsReply,
+                SendAsPlaintextOnly = draft.SendAsPlaintextOnly,
+                SourceEmailUid = draft.SourceEmailUid,
+                SourceEmailFolder = draft.SourceEmailFolder.HasValue ? (int)draft.SourceEmailFolder.Value : null
+            };
+
+            byte[] utf8 = JsonSerializer.SerializeToUtf8Bytes(payload, PayloadJsonOptions);
+            byte[] payloadEnc;
+            try
+            {
+                payloadEnc = MailDbCrypto.Encrypt(utf8, lease, BuildDraftAad(draft.Id, draft.AccountId), compress: true);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(utf8);
+            }
+
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = @"
+INSERT INTO drafts (
+    id, account_id, origin, is_synced_server, server_uid, server_uid_validity,
+    created_utc, updated_utc, key_id, payload_enc
+) VALUES (
+    @id, @acc, @origin, @synced, @suid, @suidv,
+    @created, @updated, @key_id, @payload
+)
+ON CONFLICT(id) DO UPDATE SET
+    account_id = excluded.account_id,
+    origin = excluded.origin,
+    is_synced_server = excluded.is_synced_server,
+    server_uid = excluded.server_uid,
+    server_uid_validity = excluded.server_uid_validity,
+    updated_utc = excluded.updated_utc,
+    key_id = excluded.key_id,
+    payload_enc = excluded.payload_enc;";
+            cmd.Parameters.AddWithValue("@id", draft.Id);
+            cmd.Parameters.AddWithValue("@acc", draft.AccountId ?? string.Empty);
+            cmd.Parameters.AddWithValue("@origin", (int)draft.Origin);
+            cmd.Parameters.AddWithValue("@synced", draft.IsSyncedToServer ? 1 : 0);
+            cmd.Parameters.AddWithValue("@suid", draft.ServerUid.HasValue ? (long)draft.ServerUid.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@suidv", draft.ServerUidValidity.HasValue ? (long)draft.ServerUidValidity.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@created", draft.CreatedUtc.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("@updated", draft.UpdatedUtc.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("@key_id", lease.ActiveKeyId);
+            cmd.Parameters.AddWithValue("@payload", payloadEnc);
+            cmd.ExecuteNonQuery();
+        }
+
+        private static AgentSendRequest? ReadSendRequestFromReader(SqliteDataReader reader, MailDbKeyLease lease)
+        {
+            string id = reader.GetString(0);
+            string accountId = reader.GetString(1);
+            string source = reader.GetString(2);
+            var status = (SendRequestStatus)reader.GetInt32(3);
+            bool reqExtAtt = reader.GetInt64(4) != 0;
+            int recCount = reader.GetInt32(5);
+            long createdMs = reader.GetInt64(6);
+            long expiresMs = reader.GetInt64(7);
+            DateTimeOffset? resolvedUtc = reader.IsDBNull(8) ? null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(8));
+            string? draftId = reader.IsDBNull(9) ? null : reader.GetString(9);
+            string? msg = reader.IsDBNull(10) ? null : reader.GetString(10);
+            byte[] blob = (byte[])reader[11];
+
+            if (!MailDbCrypto.TryDecrypt(blob, lease, BuildSendRequestAad(id, accountId), out byte[] jsonBytes, out _))
+            {
+                return null;
+            }
+
+            EncryptedSendRequestPayload? payload;
+            try
+            {
+                payload = JsonSerializer.Deserialize<EncryptedSendRequestPayload>(jsonBytes, PayloadJsonOptions);
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(jsonBytes);
+            }
+
+            if (payload == null) return null;
+
+            return new AgentSendRequest
+            {
+                Id = id,
+                AccountId = accountId,
+                AccountName = payload.AccountName ?? string.Empty,
+                AccountEmail = payload.AccountEmail ?? string.Empty,
+                Source = source,
+                Status = status,
+                To = payload.To ?? string.Empty,
+                Cc = payload.Cc ?? string.Empty,
+                Bcc = payload.Bcc ?? string.Empty,
+                Subject = payload.Subject ?? string.Empty,
+                BodyMarkdown = payload.BodyMarkdown ?? string.Empty,
+                InReplyTo = payload.InReplyTo,
+                References = payload.References ?? new List<string>(),
+                IsReply = payload.IsReply,
+                SendAsPlaintextOnly = payload.SendAsPlaintextOnly,
+                Attachments = payload.Attachments ?? new List<OutboundAttachmentSnapshot>(),
+                RequiresExternalAttachmentApproval = reqExtAtt,
+                RecipientCount = recCount,
+                SourceDraftId = payload.SourceDraftId,
+                CreatedUtc = DateTimeOffset.FromUnixTimeMilliseconds(createdMs),
+                ExpiresUtc = DateTimeOffset.FromUnixTimeMilliseconds(expiresMs),
+                ResolvedUtc = resolvedUtc,
+                SavedDraftId = draftId,
+                ResultMessage = msg
+            };
         }
     }
 }

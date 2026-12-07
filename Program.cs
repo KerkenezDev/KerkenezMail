@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Windows.Forms;
 using KerkenezMail.Languages;
+using KerkenezMail.Models;
 using KerkenezMail.Services;
 using KerkenezMail.UI;
 
@@ -18,6 +19,17 @@ namespace KerkenezMail
         [STAThread]
         static void Main(string[] args)
         {
+            ConfigService.CurrentVersionProvider = () => UninstallRegistrationService.CurrentVersion;
+            MailFolderExtensions.DisplayNameResolver = folder => folder switch
+            {
+                MailFolderType.Inbox => Lang.T(StringKeys.NavInbox),
+                MailFolderType.Sent => Lang.T(StringKeys.NavSent),
+                MailFolderType.Archive => Lang.T(StringKeys.NavArchived),
+                MailFolderType.Spam => Lang.T(StringKeys.NavSpam),
+                MailFolderType.Trash => Lang.T(StringKeys.NavTrash),
+                _ => folder.ToString()
+            };
+
             // Ensure temp folder cleanup on process exit
             AppDomain.CurrentDomain.ProcessExit += (s, e) => ConfigService.CleanTempFolder();
 
@@ -48,6 +60,39 @@ namespace KerkenezMail
             // Always ensure application registration in HKCU Uninstall key is created/updated (e.g. if app moved)
             UninstallRegistrationService.RegisterOrUpdate();
 
+            // Record desktop executable path in db_meta so kmail can invoke --approve-send cleanly
+            RecordAppExePathBestEffort();
+
+            // 1B. Handle --approve-send switch (Non-focus-stealing desktop approval popup host)
+            if (args != null && args.Any(a => a.Equals("--approve-send", StringComparison.OrdinalIgnoreCase) ||
+                                              a.Equals("/approve-send", StringComparison.OrdinalIgnoreCase)))
+            {
+                SendApprovalHost.Run();
+                return;
+            }
+
+            // 1C. Handle --open-draft <draftId> switch (Launched from "Edit in Kerkenez Mail")
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length - 1; i++)
+                {
+                    if (args[i].Equals("--open-draft", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(args[i + 1]))
+                    {
+                        try
+                        {
+                            var mailDb = new MailDatabaseService(
+                                ConfigService.MailDatabaseFilePath,
+                                new MailDbKeyVaultService(ConfigService.MailDbKeyFilePath));
+                            mailDb.SetDbMeta("pending_open_draft_id", args[i + 1].Trim());
+                            MailDatabaseService.SignalExternalChange();
+                        }
+                        catch { }
+                        break;
+                    }
+                }
+            }
+
             // Ensure AUMID is registered for persistent Windows Action Center notifications
             NotificationService.EnsureRegistered();
 
@@ -67,6 +112,22 @@ namespace KerkenezMail
 
             // 3. Normal Execution (Main GUI Application)
             RunMainUiMode();
+        }
+
+        private static void RecordAppExePathBestEffort()
+        {
+            try
+            {
+                string exePath = Application.ExecutablePath;
+                if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
+                {
+                    var mailDb = new MailDatabaseService(
+                        ConfigService.MailDatabaseFilePath,
+                        new MailDbKeyVaultService(ConfigService.MailDbKeyFilePath));
+                    mailDb.SetDbMeta("app_exe_path", exePath);
+                }
+            }
+            catch { }
         }
 
         private static void RunDaemonMode()
@@ -188,7 +249,7 @@ namespace KerkenezMail
             {
                 try
                 {
-                    ConfigService.Uninstall();
+                    AppUninstallService.Uninstall();
                 }
                 catch { }
                 return;
@@ -202,7 +263,7 @@ namespace KerkenezMail
 
             if (res == DialogResult.Yes)
             {
-                bool success = ConfigService.Uninstall();
+                bool success = AppUninstallService.Uninstall();
                 if (success)
                 {
                     MessageBox.Show(

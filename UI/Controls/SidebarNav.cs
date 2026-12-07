@@ -21,9 +21,10 @@ namespace KerkenezMail.UI.Controls
         {
             0 => Lang.T(StringKeys.NavInbox),
             1 => Lang.T(StringKeys.NavSendMail),
-            2 => Lang.T(StringKeys.NavAccounts),
-            3 => Lang.T(StringKeys.NavSettings),
-            4 => Lang.T(StringKeys.NavLiveLogs),
+            2 => Lang.T(StringKeys.NavDrafts),
+            3 => Lang.T(StringKeys.NavAccounts),
+            4 => Lang.T(StringKeys.NavSettings),
+            5 => Lang.T(StringKeys.NavLiveLogs),
             _ => ""
         };
 
@@ -40,6 +41,7 @@ namespace KerkenezMail.UI.Controls
         {
             "Inbox",
             "Send Mail",
+            "Drafts",
             "Accounts",
             "Settings",
             "Live Logs"
@@ -57,6 +59,7 @@ namespace KerkenezMail.UI.Controls
         {
             "\uE715", // Mail (Inbox)
             "\uE724", // Paper plane (Send Mail)
+            "\uE70F", // Edit / Drafts
             "\uE716", // People (Accounts)
             "\uE713", // Settings gear
             "\uE700"  // Menu (Live Logs)

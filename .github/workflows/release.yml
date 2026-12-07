@@ -29,7 +29,7 @@ jobs:
 
       - name: Compile Single-File Executable
         run: |
-          dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish
+          dotnet publish KerkenezMail.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish
 
       - name: Package Release ZIP
         shell: pwsh

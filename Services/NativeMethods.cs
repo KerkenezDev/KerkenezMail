@@ -9,6 +9,11 @@ namespace KerkenezMail.Services
     {
         public const int SW_RESTORE = 9;
         public const int SW_SHOW = 5;
+        public const int SW_SHOWNOACTIVATE = 4;
+
+        public const int WS_EX_NOACTIVATE = 0x08000000;
+        public const int WS_EX_TOPMOST = 0x00000008;
+        public const int WS_EX_TOOLWINDOW = 0x00000080;
 
         public const uint WM_USER = 0x0400;
         public const uint WM_TRAYICON = WM_USER + 101;

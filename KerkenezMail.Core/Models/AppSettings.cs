@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json.Serialization;
-using System.Windows.Forms;
 using KerkenezMail.Services;
 
 namespace KerkenezMail.Models
@@ -30,11 +30,25 @@ namespace KerkenezMail.Models
 
         public bool IsAiDisabled => IsExplicitAiDisabled || IsBatterySaverActive;
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SystemPowerStatus
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern bool GetSystemPowerStatus(out SystemPowerStatus lpSystemPowerStatus);
+
         public static bool IsRunningOnBattery()
         {
             try
             {
-                return SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
+                return GetSystemPowerStatus(out var status) && status.ACLineStatus == 0;
             }
             catch
             {

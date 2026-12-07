@@ -1757,5 +1757,472 @@ namespace KerkenezMail.Services
         {
             await OutlookOAuthService.AuthenticateMailServiceAsync(client, account, null, logger, ct);
         }
+
+        // ==========================================
+        // Agent-Safe IMAP Operations & Server Drafts
+        // ==========================================
+
+        private static async Task<ImapClient> ConnectAndAuthenticateAsync(
+            EmailAccount account,
+            int timeoutMs = 15000,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            var client = new ImapClient { Timeout = timeoutMs };
+            try
+            {
+                var sslOption = account.UseSsl ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.Auto;
+                await client.ConnectAsync(account.Host, account.Port, sslOption, ct);
+                await AuthenticateClientAsync(client, account, logger, ct);
+                return client;
+            }
+            catch
+            {
+                client.Dispose();
+                throw;
+            }
+        }
+
+        public async Task<(bool Success, string Message)> SetReadStatusAsync(
+            EmailAccount account,
+            IEnumerable<uint> uids,
+            MailFolderType folderType,
+            bool isRead,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            var uidList = uids.Where(u => u > 0).Distinct().Select(u => new UniqueId(u)).ToList();
+            if (uidList.Count == 0) return (false, "No valid UIDs specified.");
+            if (!account.IsEnabled) return (false, "Account is disabled.");
+
+            try
+            {
+                using var client = await ConnectAndAuthenticateAsync(account, 15000, logger, ct);
+                var folder = await ResolveFolderAsync(client, folderType, ct);
+                if (folder == null)
+                {
+                    await client.DisconnectAsync(true, ct);
+                    return (false, $"Folder '{folderType.GetDisplayName()}' could not be resolved.");
+                }
+
+                await folder.OpenAsync(FolderAccess.ReadWrite, ct);
+                if (isRead)
+                {
+                    await folder.AddFlagsAsync(uidList, MessageFlags.Seen, true, ct);
+                }
+                else
+                {
+                    await folder.RemoveFlagsAsync(uidList, MessageFlags.Seen, true, ct);
+                }
+
+                await client.DisconnectAsync(true, ct);
+                return (true, $"Marked {uidList.Count} message(s) as {(isRead ? "read" : "unread")}.");
+            }
+            catch (Exception ex)
+            {
+                return (false, $"Failed to update read status: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Safely moves messages to Trash without EVER falling back to permanent deletion / Expunge.
+        /// </summary>
+        public Task<(bool Success, string Message)> SafeMoveToTrashAsync(
+            EmailAccount account,
+            IEnumerable<uint> uids,
+            MailFolderType sourceFolderType,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            if (sourceFolderType == MailFolderType.Trash)
+            {
+                return Task.FromResult((false, "Permanent deletion from Trash is blocked."));
+            }
+            return SafeMoveToFolderAsync(account, uids, sourceFolderType, MailFolderType.Trash, logger, ct);
+        }
+
+        public Task<(bool Success, string Message)> SafeArchiveEmailsAsync(
+            EmailAccount account,
+            IEnumerable<uint> uids,
+            MailFolderType sourceFolderType,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            return SafeMoveToFolderAsync(account, uids, sourceFolderType, MailFolderType.Archive, logger, ct);
+        }
+
+        public Task<(bool Success, string Message)> SafeMoveToInboxAsync(
+            EmailAccount account,
+            IEnumerable<uint> uids,
+            MailFolderType sourceFolderType,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            return SafeMoveToFolderAsync(account, uids, sourceFolderType, MailFolderType.Inbox, logger, ct);
+        }
+
+        private async Task<(bool Success, string Message)> SafeMoveToFolderAsync(
+            EmailAccount account,
+            IEnumerable<uint> uids,
+            MailFolderType sourceFolderType,
+            MailFolderType targetFolderType,
+            IProgress<string>? logger,
+            CancellationToken ct)
+        {
+            var uidList = uids.Where(u => u > 0).Distinct().Select(u => new UniqueId(u)).ToList();
+            if (uidList.Count == 0) return (false, "No valid UIDs specified.");
+            if (!account.IsEnabled) return (false, "Account is disabled.");
+            if (sourceFolderType == targetFolderType)
+            {
+                return (true, $"Messages are already in {targetFolderType.GetDisplayName()}.");
+            }
+
+            try
+            {
+                using var client = await ConnectAndAuthenticateAsync(account, 15000, logger, ct);
+                var sourceFolder = await ResolveFolderAsync(client, sourceFolderType, ct);
+                if (sourceFolder == null)
+                {
+                    await client.DisconnectAsync(true, ct);
+                    return (false, $"Source folder '{sourceFolderType.GetDisplayName()}' could not be resolved.");
+                }
+
+                var targetFolder = await ResolveFolderAsync(client, targetFolderType, ct);
+                if (targetFolder == null || string.Equals(targetFolder.FullName, sourceFolder.FullName, StringComparison.OrdinalIgnoreCase))
+                {
+                    await client.DisconnectAsync(true, ct);
+                    return (false, $"Target folder '{targetFolderType.GetDisplayName()}' is unavailable on this server; refusing unsafe fallback.");
+                }
+
+                await sourceFolder.OpenAsync(FolderAccess.ReadWrite, ct);
+                await sourceFolder.MoveToAsync(uidList, targetFolder, ct);
+                await client.DisconnectAsync(true, ct);
+                return (true, $"Moved {uidList.Count} message(s) to {targetFolderType.GetDisplayName()}.");
+            }
+            catch (Exception ex)
+            {
+                return (false, $"Move to {targetFolderType.GetDisplayName()} failed: {ex.Message}");
+            }
+        }
+
+        public async Task<EmailItem?> FetchSingleEmailByUidAsync(
+            EmailAccount account,
+            uint uid,
+            MailFolderType folderType,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            if (uid == 0 || !account.IsEnabled) return null;
+
+            using var client = await ConnectAndAuthenticateAsync(account, 20000, logger, ct);
+            var folder = await ResolveFolderAsync(client, folderType, ct);
+            if (folder == null)
+            {
+                await client.DisconnectAsync(true, ct);
+                return null;
+            }
+
+            await folder.OpenAsync(FolderAccess.ReadOnly, ct);
+            var uniqueId = new UniqueId(uid);
+            var summaries = await folder.FetchAsync(new[] { uniqueId }, CreateNoAttachmentFetchRequest(), ct);
+            var summary = summaries.FirstOrDefault();
+            if (summary == null)
+            {
+                await client.DisconnectAsync(true, ct);
+                return null;
+            }
+
+            bool isRead = summary.Flags.HasValue && summary.Flags.Value.HasFlag(MessageFlags.Seen);
+            var item = await FetchEmailWithoutAttachmentsAsync(folder, account, summary, folder.UidValidity, folderType, isRead, ct);
+            await client.DisconnectAsync(true, ct);
+            return item;
+        }
+
+        public async Task<List<EmailItem>> SearchServerEmailsAsync(
+            EmailAccount account,
+            MailFolderType folderType,
+            string? query,
+            string? sender,
+            string? subject,
+            DateTimeOffset? sinceUtc,
+            DateTimeOffset? beforeUtc,
+            bool unreadOnly,
+            int limit = 25,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            var results = new List<EmailItem>();
+            if (!account.IsEnabled) return results;
+
+            limit = Math.Clamp(limit, 1, 100);
+            using var client = await ConnectAndAuthenticateAsync(account, 20000, logger, ct);
+            var folder = await ResolveFolderAsync(client, folderType, ct);
+            if (folder == null)
+            {
+                await client.DisconnectAsync(true, ct);
+                return results;
+            }
+
+            await folder.OpenAsync(FolderAccess.ReadOnly, ct);
+
+            SearchQuery searchQuery = unreadOnly ? SearchQuery.NotSeen : SearchQuery.All;
+            if (!string.IsNullOrWhiteSpace(query))
+            {
+                var q = SearchQuery.SubjectContains(query)
+                    .Or(SearchQuery.FromContains(query))
+                    .Or(SearchQuery.BodyContains(query));
+                searchQuery = searchQuery.And(q);
+            }
+            if (!string.IsNullOrWhiteSpace(sender))
+            {
+                searchQuery = searchQuery.And(SearchQuery.FromContains(sender));
+            }
+            if (!string.IsNullOrWhiteSpace(subject))
+            {
+                searchQuery = searchQuery.And(SearchQuery.SubjectContains(subject));
+            }
+            if (sinceUtc.HasValue)
+            {
+                searchQuery = searchQuery.And(SearchQuery.DeliveredAfter(sinceUtc.Value.UtcDateTime.Date));
+            }
+            if (beforeUtc.HasValue)
+            {
+                searchQuery = searchQuery.And(SearchQuery.DeliveredBefore(beforeUtc.Value.UtcDateTime.Date.AddDays(1)));
+            }
+
+            var uids = await folder.SearchAsync(searchQuery, ct);
+            if (uids.Count > 0)
+            {
+                var targetUids = uids.Reverse().Take(limit).ToList();
+                var summaries = await folder.FetchAsync(targetUids, CreateNoAttachmentFetchRequest(), ct);
+
+                foreach (var summary in summaries.OrderByDescending(s => s.Envelope?.Date ?? s.InternalDate ?? DateTimeOffset.MinValue))
+                {
+                    bool isRead = summary.Flags.HasValue && summary.Flags.Value.HasFlag(MessageFlags.Seen);
+                    string subj = string.IsNullOrWhiteSpace(summary.Envelope?.Subject) ? "(No Subject)" : summary.Envelope.Subject;
+                    string from = summary.Envelope?.From?.Mailboxes?.FirstOrDefault()?.ToString()
+                        ?? summary.Envelope?.From?.ToString()
+                        ?? "(Unknown Sender)";
+                    var date = summary.Envelope?.Date ?? summary.InternalDate ?? DateTimeOffset.UtcNow;
+
+                    var detectedAttachments = new List<EmailAttachmentInfo>();
+                    int partIdx = 0;
+                    if (summary.Attachments != null)
+                    {
+                        foreach (var att in summary.Attachments)
+                        {
+                            string fileName = att.FileName ?? att.ContentDisposition?.FileName ?? $"attachment_{partIdx + 1}";
+                            long size = att.ContentDisposition?.Size ?? (att.Octets > 0 ? (long)att.Octets : 0L);
+                            detectedAttachments.Add(new EmailAttachmentInfo
+                            {
+                                FileName = fileName,
+                                FileSizeBytes = size,
+                                MimeType = att.ContentType?.MimeType ?? "application/octet-stream",
+                                ContentId = att.ContentId,
+                                PartIndex = partIdx++,
+                                PartSpecifier = att.PartSpecifier
+                            });
+                        }
+                    }
+
+                    results.Add(new EmailItem
+                    {
+                        Id = $"{account.Id}:{(int)folderType}:{summary.UniqueId.Id}",
+                        AccountId = account.Id,
+                        UniqueId = summary.UniqueId.Id,
+                        UidValidity = folder.UidValidity,
+                        AccountName = account.Name,
+                        AccountEmail = account.Email,
+                        Subject = subj,
+                        Sender = from,
+                        Date = date,
+                        MessageId = summary.Envelope?.MessageId,
+                        InReplyTo = summary.Envelope?.InReplyTo,
+                        References = summary.References?.ToList() ?? new List<string>(),
+                        Attachments = detectedAttachments,
+                        IsRead = isRead,
+                        Folder = folderType,
+                        IsBodyLoaded = false
+                    });
+                }
+            }
+
+            await client.DisconnectAsync(true, ct);
+            return results;
+        }
+
+        public static async Task<IMailFolder?> ResolveDraftsFolderAsync(ImapClient client, CancellationToken ct = default)
+        {
+            try
+            {
+                var f = client.GetFolder(SpecialFolder.Drafts);
+                if (f != null) return f;
+            }
+            catch { }
+
+            return await FindFolderByNamesAsync(client, ct, "drafts", "draft", "taslaklar", "entwürfe", "inbox.drafts");
+        }
+
+        public async Task<List<MailDraft>> ListServerDraftsAsync(
+            EmailAccount account,
+            int limit = 50,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            var drafts = new List<MailDraft>();
+            if (!account.IsEnabled) return drafts;
+
+            limit = Math.Clamp(limit, 1, 100);
+            using var client = await ConnectAndAuthenticateAsync(account, 20000, logger, ct);
+            var folder = await ResolveDraftsFolderAsync(client, ct);
+            if (folder == null)
+            {
+                await client.DisconnectAsync(true, ct);
+                return drafts;
+            }
+
+            await folder.OpenAsync(FolderAccess.ReadOnly, ct);
+            var uids = await folder.SearchAsync(SearchQuery.All, ct);
+            if (uids.Count > 0)
+            {
+                var targetUids = uids.Reverse().Take(limit).ToList();
+                foreach (var uid in targetUids)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    try
+                    {
+                        var message = await folder.GetMessageAsync(uid, ct);
+                        string body = !string.IsNullOrWhiteSpace(message.TextBody)
+                            ? message.TextBody
+                            : ExtractAndCleanBody(message);
+
+                        drafts.Add(new MailDraft
+                        {
+                            Id = $"imap-{account.Id}-{folder.UidValidity}-{uid.Id}",
+                            AccountId = account.Id,
+                            AccountName = account.Name,
+                            AccountEmail = account.Email,
+                            Origin = DraftOrigin.Server,
+                            CreatedBy = "imap",
+                            To = string.Join(", ", message.To.Mailboxes.Select(m => m.ToString())),
+                            Cc = string.Join(", ", message.Cc.Mailboxes.Select(m => m.ToString())),
+                            Bcc = string.Join(", ", message.Bcc.Mailboxes.Select(m => m.ToString())),
+                            Subject = message.Subject ?? string.Empty,
+                            BodyMarkdown = body ?? string.Empty,
+                            InReplyTo = message.InReplyTo,
+                            References = message.References?.ToList() ?? new List<string>(),
+                            IsReply = !string.IsNullOrWhiteSpace(message.InReplyTo),
+                            IsSyncedToServer = true,
+                            ServerUid = uid.Id,
+                            ServerUidValidity = folder.UidValidity,
+                            CreatedUtc = message.Date != default ? message.Date : DateTimeOffset.UtcNow,
+                            UpdatedUtc = message.Date != default ? message.Date : DateTimeOffset.UtcNow
+                        });
+                    }
+                    catch { }
+                }
+            }
+
+            await client.DisconnectAsync(true, ct);
+            return drafts;
+        }
+
+        public async Task<(bool Success, uint? NewUid, uint? UidValidity, string Message)> SaveServerDraftAsync(
+            EmailAccount account,
+            MailDraft draft,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            if (!account.IsEnabled) return (false, null, null, "Account is disabled.");
+
+            try
+            {
+                using var client = await ConnectAndAuthenticateAsync(account, 20000, logger, ct);
+                var folder = await ResolveDraftsFolderAsync(client, ct);
+                if (folder == null)
+                {
+                    await client.DisconnectAsync(true, ct);
+                    return (false, null, null, "Server Drafts folder could not be resolved.");
+                }
+
+                await folder.OpenAsync(FolderAccess.ReadWrite, ct);
+
+                var sendDraft = new SendMailDraft
+                {
+                    FromAccount = account,
+                    To = draft.To,
+                    Cc = draft.Cc,
+                    Bcc = draft.Bcc,
+                    Subject = draft.Subject,
+                    BodyMarkdown = draft.BodyMarkdown,
+                    InReplyTo = draft.InReplyTo,
+                    References = draft.References ?? new List<string>(),
+                    IsReply = draft.IsReply,
+                    SendAsPlaintextOnly = draft.SendAsPlaintextOnly
+                };
+
+                MimeMessage mime = SmtpService.BuildMimeMessage(sendDraft, logger);
+                mime.Headers.Replace("X-Kerkenez-Draft-Id", draft.Id);
+                mime.Headers.Replace("X-Kerkenez-Draft-Origin", draft.Origin.ToString());
+
+                UniqueId? appendedUid = await folder.AppendAsync(mime, MessageFlags.Draft | MessageFlags.Seen, ct);
+
+                // Remove prior server copy if we are updating a synced draft
+                if (draft.ServerUid.HasValue && draft.ServerUid.Value > 0 &&
+                    (!draft.ServerUidValidity.HasValue || draft.ServerUidValidity.Value == folder.UidValidity))
+                {
+                    var oldUid = new UniqueId(draft.ServerUid.Value);
+                    if (!appendedUid.HasValue || appendedUid.Value != oldUid)
+                    {
+                        try
+                        {
+                            await folder.AddFlagsAsync(oldUid, MessageFlags.Deleted, true, ct);
+                            await folder.ExpungeAsync(new[] { oldUid }, ct);
+                        }
+                        catch { }
+                    }
+                }
+
+                uint? resultUid = appendedUid?.Id;
+                uint uidValidity = folder.UidValidity;
+                await client.DisconnectAsync(true, ct);
+                return (true, resultUid, uidValidity, "Saved draft to server Drafts folder.");
+            }
+            catch (Exception ex)
+            {
+                return (false, null, null, $"Server draft save failed: {ex.Message}");
+            }
+        }
+
+        public async Task<(bool Success, string Message)> DeleteServerDraftAsync(
+            EmailAccount account,
+            uint serverUid,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            if (serverUid == 0 || !account.IsEnabled) return (false, "Invalid server draft UID.");
+
+            try
+            {
+                using var client = await ConnectAndAuthenticateAsync(account, 15000, logger, ct);
+                var folder = await ResolveDraftsFolderAsync(client, ct);
+                if (folder == null)
+                {
+                    await client.DisconnectAsync(true, ct);
+                    return (false, "Server Drafts folder could not be resolved.");
+                }
+
+                await folder.OpenAsync(FolderAccess.ReadWrite, ct);
+                var uid = new UniqueId(serverUid);
+                await folder.AddFlagsAsync(uid, MessageFlags.Deleted, true, ct);
+                await folder.ExpungeAsync(new[] { uid }, ct);
+                await client.DisconnectAsync(true, ct);
+                return (true, "Deleted server draft.");
+            }
+            catch (Exception ex)
+            {
+                return (false, $"Failed to delete server draft: {ex.Message}");
+            }
+        }
     }
 }

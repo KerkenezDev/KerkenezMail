@@ -422,6 +422,71 @@ namespace KerkenezMail.Languages
             Set(StringKeys.StatusStartingUp,             "Başlatılıyor...");
             Set(StringKeys.StatusDisabledClassic,        "Devre Dışı (Klasik Posta)");
             Set(StringKeys.StatusModelLoadFailed,        "Model yüklenemedi");
+
+            // --- 10. Drafts & Agent ---
+            Set(StringKeys.NavDrafts,                    "Taslaklar");
+            Set(StringKeys.DraftsTitle,                  "Kayıtlı Taslaklar");
+            Set(StringKeys.DraftsNewBtn,                 "Yeni Taslak");
+            Set(StringKeys.DraftsOpenBtn,                "Aç, Düzenle / Gönder");
+            Set(StringKeys.DraftsDeleteBtn,              "Taslağı Sil");
+            Set(StringKeys.DraftsSyncServerBtn,          "Sunucu Taslaklarını Eşitle");
+            Set(StringKeys.DraftsFilterAll,              "Tümü");
+            Set(StringKeys.DraftsFilterAgent,            "Ajan");
+            Set(StringKeys.DraftsFilterLocal,            "Yerel");
+            Set(StringKeys.DraftsFilterServer,           "Sunucu");
+            Set(StringKeys.DraftsBadgeAgent,             "🤖 Ajan");
+            Set(StringKeys.DraftsBadgeLocal,             "✏️ Yerel");
+            Set(StringKeys.DraftsBadgeServer,            "☁️ Sunucu");
+            Set(StringKeys.DraftsSyncedTag,              "Eşitlendi");
+            Set(StringKeys.DraftsEmptyHint,              "Önizlemek için bir taslak seçin veya yeni taslak oluşturun.");
+            Set(StringKeys.DraftsDeleteConfirm,          "Seçili taslak silinsin mi?");
+            Set(StringKeys.SendDraftSavedMsg,            "Taslak kaydedildi.");
+
+            // --- 11. Agent / kmail Settings & Activity Logs ---
+            Set(StringKeys.SettingsSecAgent,             "🤖  Ajan / kmail CLI ve MCP Sunucusu");
+            Set(StringKeys.SettingsAgentEnableKmail,     "kmail CLI ve yerel MCP sunucusunu etkinleştir (%LOCALAPPDATA%\\Programs\\Kerkenez\\bin dizinine kurar ve kullanıcı PATH'ine ekler)");
+            Set(StringKeys.SettingsAgentStatusNotInstalled, "kmail devre dışı / henüz kurulmadı.");
+            Set(StringKeys.SettingsAgentStatusInstalled, "v{0} kurulu: {1} (PATH: {2})");
+            Set(StringKeys.SettingsAgentStatusUpdatePending, "Güncelleme bekliyor: kmail.exe çalışan bir ajan tarafından kullanılıyor. Ajanı yeniden başlatıp Kur / Güncelle'ye tıklayın.");
+            Set(StringKeys.SettingsAgentBtnInstallUpdate, "kmail Kur / Güncelle");
+            Set(StringKeys.SettingsAgentBtnCopyMcp,      "MCP Yapılandırmasını Kopyala");
+            Set(StringKeys.SettingsAgentMcpCopied,       "kmail MCP yapılandırma JSON'u panoya kopyalandı.");
+            Set(StringKeys.SettingsAgentSyncDrafts,      "Ajan ve yerel taslakları IMAP Taslaklar klasörüyle de eşitle");
+            Set(StringKeys.SettingsAgentAllowIncomingAtt, "Ajanların güvenli gelen ekleri indirmesine izin ver (yalnızca PDF, görsel, düz metin; çalıştırılabilir/arşiv dosyalar engelli)");
+            Set(StringKeys.SettingsAgentMaxAttSizeMb,    "Maksimum gelen ek boyutu (MB):");
+            Set(StringKeys.SettingsAgentAccountsHeader,  "Hesap Bazlı Ajan Erişimi:");
+            Set(StringKeys.SettingsAgentColAccount,      "Hesap");
+            Set(StringKeys.SettingsAgentColReadDraft,    "Okuma & Taslak İzni");
+            Set(StringKeys.SettingsAgentColSendV2,       "Gönderim İzni (V2)");
+            Set(StringKeys.SettingsAgentSendModeHeader,  "Gönderim İzin Modu:");
+            Set(StringKeys.SettingsAgentModeDraftsOnly,  "Yalnızca Taslaklar (Varsayılan — V1'de Etkin)");
+            Set(StringKeys.SettingsAgentModePromptOnSend, "Gönderimde Sor (Önerilen — V2)");
+            Set(StringKeys.SettingsAgentModeTrustedAuto, "Güvenilir Otomatik Gönderim (İsteğe Bağlı — V2)");
+            Set(StringKeys.SettingsAgentV2Note,          "Tüm 3 mod etkindir: Yalnızca Taslaklar, Gönderimde Sor (masaüstü onayı) ve Güvenilir Otomatik Gönderim (izin listesi + hız/ek korumaları).");
+            Set(StringKeys.SettingsAgentAllowlistHeader, "Güvenilir Alıcı İzin Listesi (virgülle ayrılmış e-posta veya @alan-adı, V2):");
+            Set(StringKeys.SettingsAgentUnrestrictedAuto, "İzin listesi dışına kısıtsız otomatik gönderime izin ver (Gelişmiş 7/24 uyarısı — V2)");
+            Set(StringKeys.SettingsAgentOutboundAttHeader, "Onaylı klasör(ler)den giden eklere izin ver (V2)");
+            Set(StringKeys.SettingsAgentAllowedFolders,  "Onaylı giden ek klasör(ler)i (noktalı virgülle ayrılmış, V2):");
+            Set(StringKeys.SettingsAgentRateLimitsHeader, "Hız ve Alıcı Sınırları (V2 — Saatlik Maks. Gönderim | E-posta Başına Maks. Alıcı):");
+            Set(StringKeys.LogsTabLive,                  "Canlı Günlükler");
+            Set(StringKeys.LogsTabAgentActivity,         "Ajan Etkinliği");
+            Set(StringKeys.LogsBtnRefreshActivity,       "Yenile");
+            Set(StringKeys.LogsBtnClearActivity,         "Etkinliği Temizle");
+            Set(StringKeys.LogsAgentEmpty,               "Henüz kaydedilmiş ajan etkinliği yok.");
+
+            // --- 12. V2 Send Approval Popup & Pause Controls ---
+            Set(StringKeys.ApprovalPopupTitle,           "Ajan E-posta Göndermek İstiyor");
+            Set(StringKeys.ApprovalBtnApprove,           "Onayla ve Gönder");
+            Set(StringKeys.ApprovalBtnEditInApp,         "Kerkenez Mail'de Düzenle");
+            Set(StringKeys.ApprovalBtnReject,            "Reddet");
+            Set(StringKeys.ApprovalBtnRejectAllPause,    "Tümünü Reddet ve Duraklat (15d)");
+            Set(StringKeys.ApprovalCountdownFormat,      "{0} içinde otomatik reddedilir");
+            Set(StringKeys.ApprovalQueueBadge,           "Kuyruk {0} / {1}");
+            Set(StringKeys.ApprovalExternalAttWarning,   "⚠️ UYARI: {0} ek dosya onaylı klasörlerinizin DIŞINDA!");
+            Set(StringKeys.ApprovalExternalAttCheck,     "Onaylı klasörler dışındaki {0} dosyanın eklenmesini açıkça onaylıyorum");
+            Set(StringKeys.ApprovalScrollHint,           "Tam e-posta içeriğini aşağıda inceleyin:");
+            Set(StringKeys.SettingsAgentPausedBanner,    "⏸ Ajan gönderimi {0} saatine kadar duraklatıldı.");
+            Set(StringKeys.SettingsAgentBtnResume,       "Ajan Gönderimini Sürdür");
         }
     }
 }
