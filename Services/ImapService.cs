@@ -16,6 +16,29 @@ namespace KerkenezMail.Services
 {
     public class ImapService
     {
+        private static readonly string[] MailingListHeaderNames =
+        {
+            "List-Unsubscribe",
+            "List-ID",
+            "List-Post",
+            "Feedback-ID",
+            "X-Campaign",
+            "X-Mailgun-Tag",
+            "X-SES-Outgoing",
+            "Precedence"
+        };
+
+        public static FetchRequest CreateNoAttachmentFetchRequest()
+        {
+            return new FetchRequest(
+                MessageSummaryItems.UniqueId |
+                MessageSummaryItems.Flags |
+                MessageSummaryItems.Envelope |
+                MessageSummaryItems.BodyStructure |
+                MessageSummaryItems.References,
+                MailingListHeaderNames);
+        }
+
         public async Task<(bool Success, string Message, int UnreadCount)> TestConnectionAsync(
             EmailAccount account,
             CancellationToken ct = default)
@@ -89,98 +112,29 @@ namespace KerkenezMail.Services
 
                 // Take latest N messages (highest UIDs)
                 var targetUids = uids.Reverse().Take(settings.MaxEmailsPerAccount).ToList();
-                logger?.Report($"[*] {account.Name} ({folderType.GetDisplayName()}): Found {uids.Count} total messages. Fetching {targetUids.Count} recent emails...");
+                logger?.Report($"[*] {account.Name} ({folderType.GetDisplayName()}): Found {uids.Count} total messages. Fetching {targetUids.Count} recent emails (without attachments)...");
 
-                // Batch fetch flags (Seen/Unseen) for all target UIDs
-                var summaries = await targetFolder.FetchAsync(targetUids, MessageSummaryItems.Flags | MessageSummaryItems.UniqueId, ct);
-                var flagDict = summaries.ToDictionary(s => s.UniqueId, s => s.Flags);
+                // Batch fetch envelope, flags, and BODYSTRUCTURE (never downloads attachment payloads)
+                var summaries = await targetFolder.FetchAsync(targetUids, CreateNoAttachmentFetchRequest(), ct);
+                var summaryByUid = summaries.ToDictionary(s => s.UniqueId);
 
-                // Stream full MIME messages progressively
                 foreach (var uid in targetUids)
                 {
                     if (ct.IsCancellationRequested) break;
 
                     try
                     {
-                        var message = await targetFolder.GetMessageAsync(uid, ct);
+                        if (!summaryByUid.TryGetValue(uid, out var summary)) continue;
+                        bool isRead = summary.Flags.HasValue && summary.Flags.Value.HasFlag(MessageFlags.Seen);
 
-                        bool isRead = false;
-                        if (flagDict.TryGetValue(uid, out var flags) && flags.HasValue)
-                        {
-                            isRead = flags.Value.HasFlag(MessageFlags.Seen);
-                        }
-
-                        string cleanBody = ExtractAndCleanBody(message);
-                        var (displayText, displayRtf, extractedLinks) = ExtractDisplayContent(message);
-                        bool isMailingList = DetectMailingListHeaders(message);
-                        bool hasNewsletterFooter = DetectNewsletterFooter(cleanBody) || DetectNewsletterFooter(message.HtmlBody);
-
-                        // Extract attachment metadata
-                        var detectedAttachments = new List<EmailAttachmentInfo>();
-                        int partIdx = 0;
-                        foreach (var attachment in message.Attachments)
-                        {
-                            string fileName = "";
-                            long size = 0;
-                            string mimeType = attachment.ContentType?.MimeType ?? "application/octet-stream";
-                            string? contentId = attachment.ContentId;
-
-                            if (attachment is MimePart mimePart)
-                            {
-                                fileName = mimePart.FileName ?? mimePart.ContentDisposition?.FileName ?? "";
-                                if (mimePart.Content != null && mimePart.Content.Stream != null)
-                                {
-                                    try { size = mimePart.Content.Stream.Length; } catch { }
-                                }
-                                if (size == 0 && mimePart.ContentDisposition?.Size != null)
-                                {
-                                    size = mimePart.ContentDisposition.Size.Value;
-                                }
-                            }
-                            else if (attachment is MessagePart msgPart)
-                            {
-                                fileName = msgPart.ContentDisposition?.FileName ?? "message.eml";
-                            }
-
-                            if (string.IsNullOrWhiteSpace(fileName))
-                            {
-                                fileName = $"attachment_{partIdx + 1}";
-                            }
-
-                            detectedAttachments.Add(new EmailAttachmentInfo
-                            {
-                                FileName = fileName,
-                                FileSizeBytes = size,
-                                MimeType = mimeType,
-                                ContentId = contentId,
-                                PartIndex = partIdx++
-                            });
-                        }
-
-                        var emailItem = new EmailItem
-                        {
-                            UniqueId = uid.Id,
-                            AccountName = account.Name,
-                            AccountEmail = account.Email,
-                            Subject = string.IsNullOrWhiteSpace(message.Subject) ? "(No Subject)" : message.Subject,
-                            Sender = message.From.Mailboxes.FirstOrDefault()?.ToString() ?? "(Unknown Sender)",
-                            Date = message.Date,
-                            MessageId = message.MessageId,
-                            InReplyTo = message.InReplyTo,
-                            References = message.References?.ToList() ?? new List<string>(),
-                            RawBody = message.TextBody ?? message.HtmlBody ?? string.Empty,
-                            HtmlBody = message.HtmlBody,
-                            CleanBody = cleanBody,
-                            DisplayBody = displayText,
-                            DisplayRtf = displayRtf,
-                            ExtractedLinks = extractedLinks,
-                            Attachments = detectedAttachments,
-                            IsRead = isRead,
-                            Folder = folderType,
-                            Status = SummaryState.Pending,
-                            IsMailingList = isMailingList,
-                            HasNewsletterFooter = hasNewsletterFooter
-                        };
+                        var emailItem = await FetchEmailWithoutAttachmentsAsync(
+                            targetFolder,
+                            account,
+                            summary,
+                            targetFolder.UidValidity,
+                            folderType,
+                            isRead,
+                            ct);
 
                         emails.Add(emailItem);
 
@@ -231,6 +185,516 @@ namespace KerkenezMail.Services
                 .ToList();
 
             return allEmails;
+        }
+
+        public static EmailItem BuildEmailItemFromMessage(
+            MimeMessage message,
+            EmailAccount account,
+            uint uid,
+            uint uidValidity,
+            MailFolderType folderType,
+            bool isRead)
+        {
+            string cleanBody = ExtractAndCleanBody(message);
+            var (displayText, displayRtf, extractedLinks) = ExtractDisplayContent(message);
+            bool isMailingList = DetectMailingListHeaders(message);
+            bool hasNewsletterFooter = DetectNewsletterFooter(cleanBody) || DetectNewsletterFooter(message.HtmlBody);
+
+            var detectedAttachments = new List<EmailAttachmentInfo>();
+            int partIdx = 0;
+            foreach (var attachment in message.Attachments)
+            {
+                string fileName = "";
+                long size = 0;
+                string mimeType = attachment.ContentType?.MimeType ?? "application/octet-stream";
+                string? contentId = attachment.ContentId;
+
+                if (attachment is MimePart mimePart)
+                {
+                    fileName = mimePart.FileName ?? mimePart.ContentDisposition?.FileName ?? "";
+                    if (mimePart.Content != null && mimePart.Content.Stream != null)
+                    {
+                        try { size = mimePart.Content.Stream.Length; } catch { }
+                    }
+                    if (size == 0 && mimePart.ContentDisposition?.Size != null)
+                    {
+                        size = mimePart.ContentDisposition.Size.Value;
+                    }
+                }
+                else if (attachment is MessagePart msgPart)
+                {
+                    fileName = msgPart.ContentDisposition?.FileName ?? "message.eml";
+                }
+
+                if (string.IsNullOrWhiteSpace(fileName))
+                {
+                    fileName = $"attachment_{partIdx + 1}";
+                }
+
+                detectedAttachments.Add(new EmailAttachmentInfo
+                {
+                    FileName = fileName,
+                    FileSizeBytes = size,
+                    MimeType = mimeType,
+                    ContentId = contentId,
+                    PartIndex = partIdx++
+                });
+            }
+
+            return new EmailItem
+            {
+                Id = $"{account.Id}:{(int)folderType}:{uid}",
+                AccountId = account.Id,
+                UniqueId = uid,
+                UidValidity = uidValidity,
+                AccountName = account.Name,
+                AccountEmail = account.Email,
+                Subject = string.IsNullOrWhiteSpace(message.Subject) ? "(No Subject)" : message.Subject,
+                Sender = message.From.Mailboxes.FirstOrDefault()?.ToString() ?? "(Unknown Sender)",
+                Date = message.Date,
+                MessageId = message.MessageId,
+                InReplyTo = message.InReplyTo,
+                References = message.References?.ToList() ?? new List<string>(),
+                RawBody = message.TextBody ?? message.HtmlBody ?? string.Empty,
+                HtmlBody = message.HtmlBody,
+                CleanBody = cleanBody,
+                DisplayBody = displayText,
+                DisplayRtf = displayRtf,
+                ExtractedLinks = extractedLinks,
+                Attachments = detectedAttachments,
+                IsRead = isRead,
+                Folder = folderType,
+                Status = SummaryState.Pending,
+                IsMailingList = isMailingList,
+                HasNewsletterFooter = hasNewsletterFooter,
+                IsBodyLoaded = true
+            };
+        }
+
+        public static async Task<EmailItem?> FetchEmailWithoutAttachmentsAsync(
+            IMailFolder folder,
+            EmailAccount account,
+            UniqueId uid,
+            uint uidValidity,
+            MailFolderType folderType,
+            bool isRead,
+            CancellationToken ct = default)
+        {
+            var summaries = await folder.FetchAsync(new[] { uid }, CreateNoAttachmentFetchRequest(), ct);
+            var summary = summaries.FirstOrDefault();
+            if (summary == null) return null;
+
+            return await FetchEmailWithoutAttachmentsAsync(folder, account, summary, uidValidity, folderType, isRead, ct);
+        }
+
+        public static async Task<EmailItem> FetchEmailWithoutAttachmentsAsync(
+            IMailFolder folder,
+            EmailAccount account,
+            IMessageSummary summary,
+            uint uidValidity,
+            MailFolderType folderType,
+            bool isRead,
+            CancellationToken ct = default)
+        {
+            BodyPartText? textPart = summary.TextBody;
+            BodyPartText? htmlPart = summary.HtmlBody;
+
+            if (textPart == null && htmlPart == null && summary.BodyParts != null)
+            {
+                var nonAttachmentTexts = summary.BodyParts.OfType<BodyPartText>().Where(bp => !bp.IsAttachment).ToList();
+                textPart = nonAttachmentTexts.FirstOrDefault(bp => bp.IsPlain);
+                htmlPart = nonAttachmentTexts.FirstOrDefault(bp => bp.IsHtml);
+            }
+
+            string? textBody = null;
+            if (textPart != null)
+            {
+                using var entity = await folder.GetBodyPartAsync(summary.UniqueId, textPart, ct);
+                if (entity is TextPart tp)
+                {
+                    textBody = tp.Text;
+                }
+            }
+
+            string? htmlBody = null;
+            if (htmlPart != null)
+            {
+                using var entity = await folder.GetBodyPartAsync(summary.UniqueId, htmlPart, ct);
+                if (entity is TextPart hp)
+                {
+                    htmlBody = hp.Text;
+                }
+            }
+
+            string cleanBody = ExtractAndCleanBody(textBody, htmlBody);
+            var (displayText, displayRtf, extractedLinks) = ExtractDisplayContent(textBody, htmlBody);
+            bool isMailingList = DetectMailingListHeaders(summary.Headers);
+            bool hasNewsletterFooter = DetectNewsletterFooter(cleanBody) || DetectNewsletterFooter(htmlBody);
+
+            var detectedAttachments = new List<EmailAttachmentInfo>();
+            int partIdx = 0;
+            if (summary.Attachments != null)
+            {
+                foreach (var att in summary.Attachments)
+                {
+                    string fileName = att.FileName ?? att.ContentDisposition?.FileName ?? "";
+                    if (string.IsNullOrWhiteSpace(fileName))
+                    {
+                        fileName = $"attachment_{partIdx + 1}";
+                    }
+
+                    long size = 0;
+                    if (att.ContentDisposition?.Size != null && att.ContentDisposition.Size.Value > 0)
+                    {
+                        size = att.ContentDisposition.Size.Value;
+                    }
+                    else if (att.Octets > 0)
+                    {
+                        size = string.Equals(att.ContentTransferEncoding, "base64", StringComparison.OrdinalIgnoreCase)
+                            ? (long)att.Octets * 3L / 4L
+                            : (long)att.Octets;
+                    }
+
+                    detectedAttachments.Add(new EmailAttachmentInfo
+                    {
+                        FileName = fileName,
+                        FileSizeBytes = size,
+                        MimeType = att.ContentType?.MimeType ?? "application/octet-stream",
+                        ContentId = att.ContentId,
+                        PartIndex = partIdx++,
+                        PartSpecifier = att.PartSpecifier
+                    });
+                }
+            }
+
+            string subject = string.IsNullOrWhiteSpace(summary.Envelope?.Subject)
+                ? "(No Subject)"
+                : summary.Envelope.Subject;
+
+            string sender = summary.Envelope?.From?.Mailboxes?.FirstOrDefault()?.ToString()
+                ?? summary.Envelope?.From?.ToString()
+                ?? "(Unknown Sender)";
+
+            var date = summary.Envelope?.Date ?? summary.InternalDate ?? DateTimeOffset.UtcNow;
+
+            return new EmailItem
+            {
+                Id = $"{account.Id}:{(int)folderType}:{summary.UniqueId.Id}",
+                AccountId = account.Id,
+                UniqueId = summary.UniqueId.Id,
+                UidValidity = uidValidity,
+                AccountName = account.Name,
+                AccountEmail = account.Email,
+                Subject = subject,
+                Sender = sender,
+                Date = date,
+                MessageId = summary.Envelope?.MessageId,
+                InReplyTo = summary.Envelope?.InReplyTo,
+                References = summary.References?.ToList() ?? new List<string>(),
+                RawBody = textBody ?? htmlBody ?? string.Empty,
+                HtmlBody = htmlBody,
+                CleanBody = cleanBody,
+                DisplayBody = displayText,
+                DisplayRtf = displayRtf,
+                ExtractedLinks = extractedLinks,
+                Attachments = detectedAttachments,
+                IsRead = isRead,
+                Folder = folderType,
+                Status = SummaryState.Pending,
+                IsMailingList = isMailingList,
+                HasNewsletterFooter = hasNewsletterFooter,
+                IsBodyLoaded = true
+            };
+        }
+
+        public async Task<List<EmailItem>> SyncAccountFolderAsync(
+            EmailAccount account,
+            AppSettings settings,
+            MailDatabaseService? mailDb,
+            IProgress<string>? logger = null,
+            Action<EmailItem>? onEmailSynced = null,
+            Action<string, MailFolderType>? onFolderUidValidityReset = null,
+            Action<string, MailFolderType, HashSet<uint>>? onServerUidsSynced = null,
+            Action<string, MailFolderType, uint, bool>? onEmailReadFlagUpdated = null,
+            CancellationToken ct = default,
+            MailFolderType folderType = MailFolderType.Inbox)
+        {
+            var newlySynced = new List<EmailItem>();
+            if (!account.IsEnabled) return newlySynced;
+
+            if (mailDb == null || !settings.IsFolderDatabaseEnabled(folderType))
+            {
+                return await FetchEmailsFromAccountAsync(account, settings, logger, onEmailSynced, ct, folderType);
+            }
+
+            int folderRetentionDays = settings.GetFolderRetentionDays(folderType);
+            string folderName = folderType.GetDisplayName();
+            string retLabel = folderRetentionDays <= 0 ? "Forever" : $"{folderRetentionDays}d";
+
+            using var client = new ImapClient();
+            try
+            {
+                logger?.Report($"[*] Connecting to {account.Name} ({account.Email})...");
+                client.Timeout = 15000;
+                var sslOption = account.UseSsl ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.Auto;
+
+                await client.ConnectAsync(account.Host, account.Port, sslOption, ct);
+                await AuthenticateClientAsync(client, account, logger, ct);
+
+                var targetFolder = await ResolveFolderAsync(client, folderType, ct);
+                if (targetFolder == null)
+                {
+                    logger?.Report($"[-] {account.Name}: {folderType.GetDisplayName()} folder not found on server.");
+                    await client.DisconnectAsync(true, ct);
+                    return newlySynced;
+                }
+
+                var folderAccess = (settings.MarkAsSeen && folderType == MailFolderType.Inbox)
+                    ? FolderAccess.ReadWrite
+                    : FolderAccess.ReadOnly;
+
+                await targetFolder.OpenAsync(folderAccess, ct);
+
+                bool isInboxUnreadOnly = folderType == MailFolderType.Inbox && settings.OnlyUnread;
+                var searchQuery = isInboxUnreadOnly ? SearchQuery.NotSeen : SearchQuery.All;
+                var uids = await targetFolder.SearchAsync(searchQuery, ct);
+
+                uint uidValidity = targetFolder.UidValidity;
+                var existingStates = mailDb.GetFolderUidStates(account.Id, folderType);
+
+                if (uids.Count == 0)
+                {
+                    bool reset = mailDb.SyncFolderFlagsAndDeletions(
+                        account.Id,
+                        folderType,
+                        uidValidity,
+                        allServerUids: isInboxUnreadOnly ? null : Array.Empty<uint>(),
+                        readFlagUpdates: isInboxUnreadOnly ? new Dictionary<uint, bool>() : null,
+                        unreadCount: 0,
+                        out int removedFromDb,
+                        out int flagsUpdated,
+                        markMissingUnreadAsRead: isInboxUnreadOnly);
+
+                    if (reset)
+                    {
+                        logger?.Report($"[!] [DB] {account.Name} ({folderName}): UIDVALIDITY changed; cleared local cache.");
+                        onFolderUidValidityReset?.Invoke(account.Id, folderType);
+                    }
+                    else
+                    {
+                        if (removedFromDb > 0 || flagsUpdated > 0)
+                        {
+                            logger?.Report($"[*] [DB] {account.Name} ({folderName}): Updated local cache ({removedFromDb} removed, {flagsUpdated} flag(s) updated).");
+                        }
+                        if (!isInboxUnreadOnly)
+                        {
+                            onServerUidsSynced?.Invoke(account.Id, folderType, new HashSet<uint>());
+                        }
+                    }
+
+                    logger?.Report($"[✓] {account.Name}: {folderName} is empty.");
+                    await client.DisconnectAsync(true, ct);
+                    return newlySynced;
+                }
+
+                var serverUidSet = uids.Select(u => u.Id).ToHashSet();
+                var targetUids = uids.Reverse().Take(settings.MaxEmailsPerAccount).ToList();
+
+                // Fetch lightweight Flags for target UIDs + up to 200 cached UIDs still on server
+                var flagQuerySet = new HashSet<uint>(targetUids.Select(u => u.Id));
+                int extraCount = 0;
+                foreach (uint cachedUid in existingStates.Keys)
+                {
+                    if (extraCount >= 200) break;
+                    if (serverUidSet.Contains(cachedUid) && flagQuerySet.Add(cachedUid))
+                    {
+                        extraCount++;
+                    }
+                }
+
+                var flagQueryUids = flagQuerySet.Select(id => new UniqueId(id)).ToList();
+                var summaries = await targetFolder.FetchAsync(flagQueryUids, MessageSummaryItems.Flags | MessageSummaryItems.UniqueId, ct);
+
+                var flagDict = new Dictionary<uint, bool>(summaries.Count);
+                foreach (var s in summaries)
+                {
+                    bool isRead = s.Flags.HasValue && s.Flags.Value.HasFlag(MessageFlags.Seen);
+                    flagDict[s.UniqueId.Id] = isRead;
+                }
+
+                int unreadCount = isInboxUnreadOnly
+                    ? uids.Count
+                    : flagDict.Count(kv => !kv.Value);
+
+                bool uidValidityReset = mailDb.SyncFolderFlagsAndDeletions(
+                    account.Id,
+                    folderType,
+                    uidValidity,
+                    allServerUids: isInboxUnreadOnly ? null : serverUidSet,
+                    readFlagUpdates: flagDict,
+                    unreadCount: unreadCount,
+                    out int removedFromDb2,
+                    out int flagsUpdated2,
+                    markMissingUnreadAsRead: isInboxUnreadOnly);
+
+                if (uidValidityReset)
+                {
+                    existingStates.Clear();
+                    logger?.Report($"[!] [DB] {account.Name} ({folderName}): Server UIDVALIDITY changed; cleared local cache for resync.");
+                    onFolderUidValidityReset?.Invoke(account.Id, folderType);
+                }
+                else
+                {
+                    if (removedFromDb2 > 0 || flagsUpdated2 > 0)
+                    {
+                        logger?.Report($"[*] [DB] {account.Name} ({folderName}): Synced cache metadata ({removedFromDb2} removed, {flagsUpdated2} flag(s) updated).");
+                    }
+
+                    if (!isInboxUnreadOnly)
+                    {
+                        onServerUidsSynced?.Invoke(account.Id, folderType, serverUidSet);
+                    }
+
+                    foreach (var kv in flagDict)
+                    {
+                        if (existingStates.TryGetValue(kv.Key, out var cached) && cached.IsRead != kv.Value)
+                        {
+                            onEmailReadFlagUpdated?.Invoke(account.Id, folderType, kv.Key, kv.Value);
+                        }
+                    }
+                }
+
+                var uidsToDownload = targetUids
+                    .Where(u => !existingStates.TryGetValue(u.Id, out var st) || !st.HasFullBody)
+                    .ToList();
+
+                int cachedInWindow = targetUids.Count - uidsToDownload.Count;
+                logger?.Report($"[*] {account.Name} ({folderName}): {uids.Count} on server ({cachedInWindow} cached in DB, {uidsToDownload.Count} new/missing to fetch, no attachments).");
+
+                int storedCount = 0;
+                int skippedRetentionCount = 0;
+                int skippedInvalidCount = 0;
+
+                if (uidsToDownload.Count > 0)
+                {
+                    var downloadSummaries = await targetFolder.FetchAsync(uidsToDownload, CreateNoAttachmentFetchRequest(), ct);
+                    var downloadSummaryByUid = downloadSummaries.ToDictionary(s => s.UniqueId);
+
+                    foreach (var uid in uidsToDownload)
+                    {
+                        if (ct.IsCancellationRequested) break;
+
+                        try
+                        {
+                            if (!downloadSummaryByUid.TryGetValue(uid, out var summary)) continue;
+                            bool isRead = flagDict.TryGetValue(uid.Id, out bool seen)
+                                ? seen
+                                : (summary.Flags.HasValue && summary.Flags.Value.HasFlag(MessageFlags.Seen));
+
+                            var emailItem = await FetchEmailWithoutAttachmentsAsync(
+                                targetFolder,
+                                account,
+                                summary,
+                                uidValidity,
+                                folderType,
+                                isRead,
+                                ct);
+
+                            var upsertRes = mailDb.UpsertEmail(
+                                emailItem,
+                                folderRetentionDays,
+                                markNotified: false,
+                                preserveExistingSummary: true);
+
+                            storedCount += upsertRes.StoredCount;
+                            skippedRetentionCount += upsertRes.SkippedByRetentionCount;
+                            skippedInvalidCount += upsertRes.SkippedInvalidCount;
+
+                            newlySynced.Add(emailItem);
+                            onEmailSynced?.Invoke(emailItem);
+
+                            if (settings.MarkAsSeen && !isRead && folderType == MailFolderType.Inbox)
+                            {
+                                await targetFolder.AddFlagsAsync(uid, MessageFlags.Seen, true, ct);
+                                emailItem.IsRead = true;
+                                mailDb.SyncFolderFlagsAndDeletions(
+                                    account.Id,
+                                    folderType,
+                                    uidValidity,
+                                    allServerUids: null,
+                                    readFlagUpdates: new Dictionary<uint, bool> { { uid.Id, true } },
+                                    unreadCount: Math.Max(0, unreadCount - 1),
+                                    markMissingUnreadAsRead: false);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            logger?.Report($"[!] Failed to sync message UID {uid}: {ex.Message}");
+                        }
+                    }
+                }
+
+                await client.DisconnectAsync(true, ct);
+                if (uidsToDownload.Count == 0)
+                {
+                    logger?.Report($"[✓] [DB] {account.Name} ({folderName}): Up to date — {cachedInWindow} message(s) served from encrypted cache.");
+                }
+                else if (skippedRetentionCount > 0)
+                {
+                    logger?.Report($"[✓] [DB] {account.Name} ({folderName}): Synced {newlySynced.Count} message(s) — stored {storedCount}, skipped {skippedRetentionCount} older than {retLabel} retention.");
+                }
+                else
+                {
+                    logger?.Report($"[✓] [DB] {account.Name} ({folderName}): Synced {newlySynced.Count} message(s) — stored {storedCount} in encrypted database (retention: {retLabel}).");
+                }
+
+                if (skippedInvalidCount > 0)
+                {
+                    logger?.Report($"[!] [DB] {account.Name} ({folderName}): Skipped {skippedInvalidCount} message(s) due to missing AccountId/UID.");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                logger?.Report($"[!] {account.Name}: Sync cancelled.");
+            }
+            catch (Exception ex)
+            {
+                logger?.Report($"[!] {account.Name} Sync Error: {ex.Message}");
+            }
+
+            return newlySynced;
+        }
+
+        public async Task<List<EmailItem>> SyncAllAccountsParallelAsync(
+            IEnumerable<EmailAccount> accounts,
+            AppSettings settings,
+            MailDatabaseService? mailDb,
+            IProgress<string>? logger = null,
+            Action<EmailItem>? onEmailSynced = null,
+            Action<string, MailFolderType>? onFolderUidValidityReset = null,
+            Action<string, MailFolderType, HashSet<uint>>? onServerUidsSynced = null,
+            Action<string, MailFolderType, uint, bool>? onEmailReadFlagUpdated = null,
+            CancellationToken ct = default,
+            MailFolderType folderType = MailFolderType.Inbox)
+        {
+            var tasks = accounts
+                .Where(a => a.IsEnabled)
+                .Select(acc => SyncAccountFolderAsync(
+                    acc,
+                    settings,
+                    mailDb,
+                    logger,
+                    onEmailSynced,
+                    onFolderUidValidityReset,
+                    onServerUidsSynced,
+                    onEmailReadFlagUpdated,
+                    ct,
+                    folderType));
+
+            var results = await Task.WhenAll(tasks);
+            return results.SelectMany(r => r)
+                .OrderByDescending(e => e.Date)
+                .ToList();
         }
 
         public async Task<bool> DeleteEmailsAsync(
@@ -571,11 +1035,16 @@ namespace KerkenezMail.Services
 
         private static string ExtractAndCleanBody(MimeMessage message)
         {
-            string raw = message.TextBody ?? string.Empty;
+            return ExtractAndCleanBody(message.TextBody, message.HtmlBody);
+        }
 
-            if (string.IsNullOrWhiteSpace(raw) && !string.IsNullOrWhiteSpace(message.HtmlBody))
+        private static string ExtractAndCleanBody(string? textBody, string? htmlBody)
+        {
+            string raw = textBody ?? string.Empty;
+
+            if (string.IsNullOrWhiteSpace(raw) && !string.IsNullOrWhiteSpace(htmlBody))
             {
-                raw = ConvertHtmlToDisplayText(message.HtmlBody);
+                raw = ConvertHtmlToDisplayText(htmlBody);
             }
 
             if (string.IsNullOrWhiteSpace(raw))
@@ -593,8 +1062,13 @@ namespace KerkenezMail.Services
 
         public static (string DisplayText, string? DisplayRtf, List<EmailLink> Links) ExtractDisplayContent(MimeMessage message)
         {
-            string html = message.HtmlBody ?? string.Empty;
-            string text = message.TextBody ?? string.Empty;
+            return ExtractDisplayContent(message.TextBody, message.HtmlBody);
+        }
+
+        public static (string DisplayText, string? DisplayRtf, List<EmailLink> Links) ExtractDisplayContent(string? textBody, string? htmlBody)
+        {
+            string html = htmlBody ?? string.Empty;
+            string text = textBody ?? string.Empty;
             var links = new List<EmailLink>();
 
             if (!string.IsNullOrWhiteSpace(html))
@@ -903,25 +1377,30 @@ namespace KerkenezMail.Services
 
         private static bool DetectMailingListHeaders(MimeMessage message)
         {
-            if (message.Headers == null) return false;
+            return DetectMailingListHeaders(message.Headers);
+        }
 
-            if (message.Headers.Contains(HeaderId.ListUnsubscribe) ||
-                message.Headers.Contains(HeaderId.ListId) ||
-                message.Headers.Contains(HeaderId.ListPost) ||
-                message.Headers.Contains("List-Unsubscribe") ||
-                message.Headers.Contains("List-ID") ||
-                message.Headers.Contains("List-Post") ||
-                message.Headers.Contains("Feedback-ID") ||
-                message.Headers.Contains("X-Campaign") ||
-                message.Headers.Contains("X-Mailgun-Tag") ||
-                message.Headers.Contains("X-SES-Outgoing"))
+        private static bool DetectMailingListHeaders(HeaderList? headers)
+        {
+            if (headers == null) return false;
+
+            if (headers.Contains(HeaderId.ListUnsubscribe) ||
+                headers.Contains(HeaderId.ListId) ||
+                headers.Contains(HeaderId.ListPost) ||
+                headers.Contains("List-Unsubscribe") ||
+                headers.Contains("List-ID") ||
+                headers.Contains("List-Post") ||
+                headers.Contains("Feedback-ID") ||
+                headers.Contains("X-Campaign") ||
+                headers.Contains("X-Mailgun-Tag") ||
+                headers.Contains("X-SES-Outgoing"))
             {
                 return true;
             }
 
-            if (message.Headers.Contains(HeaderId.Precedence))
+            if (headers.Contains(HeaderId.Precedence))
             {
-                string prec = message.Headers[HeaderId.Precedence] ?? "";
+                string prec = headers[HeaderId.Precedence] ?? "";
                 if (prec.Contains("bulk", StringComparison.OrdinalIgnoreCase) ||
                     prec.Contains("list", StringComparison.OrdinalIgnoreCase) ||
                     prec.Contains("junk", StringComparison.OrdinalIgnoreCase))
@@ -1007,7 +1486,9 @@ namespace KerkenezMail.Services
             string fileName,
             string targetFilePath,
             IProgress<string>? logger = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            MailFolderType folderType = MailFolderType.Inbox,
+            string? partSpecifier = null)
         {
             using var client = new ImapClient();
             try
@@ -1019,43 +1500,103 @@ namespace KerkenezMail.Services
                 await client.ConnectAsync(account.Host, account.Port, sslOption, ct);
                 await AuthenticateClientAsync(client, account, logger, ct);
 
-                var inbox = client.Inbox;
-                await inbox.OpenAsync(FolderAccess.ReadOnly, ct);
-
-                var message = await inbox.GetMessageAsync(new UniqueId(uniqueId), ct);
-                var attachments = message.Attachments.ToList();
-
-                MimeEntity? targetEntity = null;
-                if (partIndex >= 0 && partIndex < attachments.Count)
+                var folder = await ResolveFolderAsync(client, folderType, ct);
+                if (folder == null)
                 {
-                    targetEntity = attachments[partIndex];
+                    await client.DisconnectAsync(true, ct);
+                    return (false, $"Folder '{folderType.GetDisplayName()}' not found on server.");
                 }
-                else
+
+                await folder.OpenAsync(FolderAccess.ReadOnly, ct);
+
+                var uid = new UniqueId(uniqueId);
+                MimeEntity? targetEntity = null;
+                MimeMessage? fallbackMessage = null;
+
+                try
                 {
-                    targetEntity = attachments.FirstOrDefault(a =>
-                        (a is MimePart mp && string.Equals(mp.FileName, fileName, StringComparison.OrdinalIgnoreCase)) ||
-                        (a.ContentDisposition != null && string.Equals(a.ContentDisposition.FileName, fileName, StringComparison.OrdinalIgnoreCase)));
+                    var summaries = await folder.FetchAsync(new[] { uid }, MessageSummaryItems.BodyStructure, ct);
+                    var bodyAttachments = summaries.FirstOrDefault()?.Attachments?.ToList();
+                    if (bodyAttachments != null && bodyAttachments.Count > 0)
+                    {
+                        BodyPartBasic? matchedPart = null;
+                        if (!string.IsNullOrWhiteSpace(partSpecifier))
+                        {
+                            matchedPart = bodyAttachments.FirstOrDefault(a =>
+                                string.Equals(a.PartSpecifier, partSpecifier, StringComparison.OrdinalIgnoreCase));
+                        }
+                        if (matchedPart == null && partIndex >= 0 && partIndex < bodyAttachments.Count)
+                        {
+                            matchedPart = bodyAttachments[partIndex];
+                        }
+                        if (matchedPart == null && !string.IsNullOrWhiteSpace(fileName))
+                        {
+                            matchedPart = bodyAttachments.FirstOrDefault(a =>
+                                string.Equals(a.FileName, fileName, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(a.ContentDisposition?.FileName, fileName, StringComparison.OrdinalIgnoreCase));
+                        }
+
+                        if (matchedPart != null)
+                        {
+                            targetEntity = await folder.GetBodyPartAsync(uid, matchedPart, ct);
+                        }
+                    }
+                }
+                catch
+                {
+                    // Fallback to full message fetch below if BODYSTRUCTURE lookup fails
                 }
 
                 if (targetEntity == null)
                 {
-                    await client.DisconnectAsync(true, ct);
-                    return (false, $"Attachment '{fileName}' not found in message.");
-                }
+                    fallbackMessage = await folder.GetMessageAsync(uid, ct);
+                    var attachments = fallbackMessage.Attachments.ToList();
 
-                using (var outputStream = File.Create(targetFilePath))
-                {
-                    if (targetEntity is MimePart mimePart && mimePart.Content != null)
+                    if (partIndex >= 0 && partIndex < attachments.Count)
                     {
-                        await mimePart.Content.DecodeToAsync(outputStream, ct);
-                    }
-                    else if (targetEntity is MessagePart msgPart && msgPart.Message != null)
-                    {
-                        await msgPart.Message.WriteToAsync(outputStream, ct);
+                        targetEntity = attachments[partIndex];
                     }
                     else
                     {
-                        await targetEntity.WriteToAsync(outputStream, ct);
+                        targetEntity = attachments.FirstOrDefault(a =>
+                            (a is MimePart mp && string.Equals(mp.FileName, fileName, StringComparison.OrdinalIgnoreCase)) ||
+                            (a.ContentDisposition != null && string.Equals(a.ContentDisposition.FileName, fileName, StringComparison.OrdinalIgnoreCase)));
+                    }
+                }
+
+                try
+                {
+                    if (targetEntity == null)
+                    {
+                        await client.DisconnectAsync(true, ct);
+                        return (false, $"Attachment '{fileName}' not found in message.");
+                    }
+
+                    using (var outputStream = File.Create(targetFilePath))
+                    {
+                        if (targetEntity is MimePart mimePart && mimePart.Content != null)
+                        {
+                            await mimePart.Content.DecodeToAsync(outputStream, ct);
+                        }
+                        else if (targetEntity is MessagePart msgPart && msgPart.Message != null)
+                        {
+                            await msgPart.Message.WriteToAsync(outputStream, ct);
+                        }
+                        else
+                        {
+                            await targetEntity.WriteToAsync(outputStream, ct);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (fallbackMessage != null)
+                    {
+                        fallbackMessage.Dispose();
+                    }
+                    else
+                    {
+                        targetEntity?.Dispose();
                     }
                 }
 
@@ -1071,7 +1612,7 @@ namespace KerkenezMail.Services
         }
 
         /// <summary>
-        /// Lightweight on-demand fetch of the original HTML body of an email for browser rendering.
+        /// Lightweight on-demand fetch of the original HTML body of an email for browser rendering (zero attachment bytes).
         /// </summary>
         public async Task<string?> FetchEmailHtmlBodyAsync(
             EmailAccount account,
@@ -1093,10 +1634,24 @@ namespace KerkenezMail.Services
 
                 await folder.OpenAsync(FolderAccess.ReadOnly, ct);
 
-                var message = await folder.GetMessageAsync(new UniqueId(uniqueId), ct);
-                await client.DisconnectAsync(true, ct);
+                var uid = new UniqueId(uniqueId);
+                string? htmlBody = null;
+                var summaries = await folder.FetchAsync(new[] { uid }, MessageSummaryItems.BodyStructure, ct);
+                var summary = summaries.FirstOrDefault();
+                var htmlPart = summary?.HtmlBody
+                    ?? summary?.BodyParts?.OfType<BodyPartText>().FirstOrDefault(bp => !bp.IsAttachment && bp.IsHtml);
 
-                return message.HtmlBody;
+                if (htmlPart != null)
+                {
+                    using var entity = await folder.GetBodyPartAsync(uid, htmlPart, ct);
+                    if (entity is TextPart tp)
+                    {
+                        htmlBody = tp.Text;
+                    }
+                }
+
+                await client.DisconnectAsync(true, ct);
+                return htmlBody;
             }
             catch
             {

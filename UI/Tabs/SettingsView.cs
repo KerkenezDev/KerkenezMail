@@ -15,10 +15,12 @@ namespace KerkenezMail.UI.Tabs
     {
         private readonly ConfigService _configService;
         private readonly LlmSummarizerService _llmService;
+        private readonly MailDatabaseService? _mailDb;
         private readonly IProgress<string> _logger;
 
         // AI Backend Selection & Containers
         public event Action? SettingsSaved;
+        public event Action? DatabaseChanged;
 
         private ComboBox _cboAiBackend = null!;
         private FlowLayoutPanel _barBackendOptions = null!;
@@ -149,6 +151,45 @@ namespace KerkenezMail.UI.Tabs
         private Label _lblDownloadPathDesc = null!;
         private Button _btnBrowsePath = null!;
         private Button _btnResetPath = null!;
+
+        // Database settings controls
+        private Label _lblSecDatabase = null!;
+        private CheckBox _chkEnableMailDb = null!;
+        private Label _lblDbRetentionHeader = null!;
+        private Label _lblDbRetentionDesc = null!;
+        private TableLayoutPanel _tblDbFolders = null!;
+        private Label _lblDbColFolder = null!;
+        private Label _lblDbColScope = null!;
+        private Label _lblDbColDays = null!;
+        private Label _lblDbColForever = null!;
+        private Label _lblDbColCached = null!;
+        private Label _lblDbApplyAllPresets = null!;
+        private readonly Dictionary<MailFolderType, DbFolderRowControls> _dbFolderRows = new();
+        private Button _btnDbPreset7d = null!;
+        private Button _btnDbPreset14d = null!;
+        private Button _btnDbPreset30d = null!;
+        private Button _btnDbPreset90d = null!;
+        private Button _btnDbPreset365d = null!;
+        private Button _btnDbPresetForever = null!;
+        private Label _lblDbRotationHeader = null!;
+        private Label _lblDbRotationDesc = null!;
+        private NumericUpDown _numDbRotationDays = null!;
+        private CheckBox _chkDbRotationManual = null!;
+        private Label _lblDbStats = null!;
+        private Button _btnRotateDbKey = null!;
+        private Button _btnCompactDb = null!;
+        private Button _btnClearDb = null!;
+        private bool _lastSaveChangedDbSettings;
+
+        private sealed class DbFolderRowControls
+        {
+            public MailFolderType Folder { get; init; }
+            public CheckBox ChkEnabled { get; init; } = null!;
+            public Label LblScope { get; init; } = null!;
+            public NumericUpDown NumDays { get; init; } = null!;
+            public CheckBox ChkForever { get; init; } = null!;
+            public Label LblCached { get; init; } = null!;
+        }
         private Label _lblSecUi = null!;
         private Label _lblScalingHeader = null!;
         private Label _lblScalingDesc = null!;
@@ -168,10 +209,11 @@ namespace KerkenezMail.UI.Tabs
 
         private FlowLayoutPanel _mainFlow = null!;
 
-        public SettingsView(ConfigService configService, LlmSummarizerService llmService, IProgress<string> logger)
+        public SettingsView(ConfigService configService, LlmSummarizerService llmService, IProgress<string> logger, MailDatabaseService? mailDb = null)
         {
             _configService = configService;
             _llmService = llmService;
+            _mailDb = mailDb;
             _logger = logger;
 
             InitializeComponent();
@@ -1057,6 +1099,329 @@ namespace KerkenezMail.UI.Tabs
             pnlAttachmentCard.Controls.Add(_lblDownloadPathDesc);
             pnlAttachmentCard.Controls.Add(rowPathControls);
 
+            // ==================== 2C. Local Encrypted Mail Database Section ====================
+            var pnlDatabaseCard = CreateCardPanel(ContentW);
+            _lblSecDatabase = CreateSectionHeader(Lang.T(StringKeys.SettingsSecDatabase));
+
+            _chkEnableMailDb = new CheckBox
+            {
+                Text = Lang.T(StringKeys.SettingsDbEnable),
+                AutoSize = true,
+                Checked = true,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(40, 40, 40),
+                Margin = new Padding(0, 0, 0, 8),
+                Cursor = Cursors.Hand
+            };
+            _chkEnableMailDb.CheckedChanged += (s, e) => UpdateDbControlsEnabledState();
+
+            _lblDbRetentionHeader = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsDbRetentionHeader),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(40, 40, 40),
+                Margin = new Padding(0, 2, 0, 2)
+            };
+
+            _lblDbRetentionDesc = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsDbRetentionDesc),
+                AutoSize = false,
+                Width = ContentW - 32,
+                Height = 36,
+                Font = new Font("Segoe UI", 8.25F),
+                ForeColor = Color.FromArgb(100, 100, 100),
+                Margin = new Padding(0, 0, 0, 8)
+            };
+
+            _tblDbFolders = new TableLayoutPanel
+            {
+                Width = ContentW - 32,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 5,
+                RowCount = 6,
+                CellBorderStyle = TableLayoutPanelCellBorderStyle.Single,
+                BackColor = Color.White,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            _tblDbFolders.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 155F));
+            _tblDbFolders.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 145F));
+            _tblDbFolders.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 98F));
+            _tblDbFolders.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 105F));
+            _tblDbFolders.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+
+            var headerBack = Color.FromArgb(242, 244, 247);
+            var headerFont = new Font("Segoe UI", 8.25F, FontStyle.Bold);
+            var headerFore = Color.FromArgb(65, 70, 80);
+
+            _lblDbColFolder = new Label { Text = Lang.T(StringKeys.SettingsDbColFolder), Dock = DockStyle.Fill, BackColor = headerBack, Font = headerFont, ForeColor = headerFore, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(8, 5, 4, 5), AutoSize = true };
+            _lblDbColScope = new Label { Text = Lang.T(StringKeys.SettingsDbColScope), Dock = DockStyle.Fill, BackColor = headerBack, Font = headerFont, ForeColor = headerFore, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(6, 5, 4, 5), AutoSize = true };
+            _lblDbColDays = new Label { Text = Lang.T(StringKeys.SettingsDbColDays), Dock = DockStyle.Fill, BackColor = headerBack, Font = headerFont, ForeColor = headerFore, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(6, 5, 4, 5), AutoSize = true };
+            _lblDbColForever = new Label { Text = Lang.T(StringKeys.SettingsDbColForever), Dock = DockStyle.Fill, BackColor = headerBack, Font = headerFont, ForeColor = headerFore, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(6, 5, 4, 5), AutoSize = true };
+            _lblDbColCached = new Label { Text = Lang.T(StringKeys.SettingsDbColCached), Dock = DockStyle.Fill, BackColor = headerBack, Font = headerFont, ForeColor = headerFore, TextAlign = ContentAlignment.MiddleRight, Padding = new Padding(4, 5, 8, 5), AutoSize = true };
+
+            _tblDbFolders.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            _tblDbFolders.Controls.Add(_lblDbColFolder, 0, 0);
+            _tblDbFolders.Controls.Add(_lblDbColScope, 1, 0);
+            _tblDbFolders.Controls.Add(_lblDbColDays, 2, 0);
+            _tblDbFolders.Controls.Add(_lblDbColForever, 3, 0);
+            _tblDbFolders.Controls.Add(_lblDbColCached, 4, 0);
+
+            _dbFolderRows.Clear();
+            var folderOrder = new[]
+            {
+                MailFolderType.Inbox,
+                MailFolderType.Sent,
+                MailFolderType.Archive,
+                MailFolderType.Spam,
+                MailFolderType.Trash
+            };
+
+            for (int i = 0; i < folderOrder.Length; i++)
+            {
+                var folder = folderOrder[i];
+                int rowIdx = i + 1;
+                _tblDbFolders.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+                var chkEnabled = new CheckBox
+                {
+                    Text = folder.GetDisplayName(),
+                    AutoSize = true,
+                    Checked = true,
+                    Font = new Font("Segoe UI", 8.75F, FontStyle.Bold),
+                    ForeColor = Color.FromArgb(40, 40, 40),
+                    Margin = new Padding(8, 6, 4, 6),
+                    Anchor = AnchorStyles.Left,
+                    Cursor = Cursors.Hand
+                };
+                chkEnabled.CheckedChanged += (s, e) => UpdateDbControlsEnabledState();
+
+                var lblScope = new Label
+                {
+                    Text = folder == MailFolderType.Inbox
+                        ? Lang.T(StringKeys.SettingsDbScopeUiAndDaemon)
+                        : Lang.T(StringKeys.SettingsDbScopeUiOnly),
+                    AutoSize = true,
+                    Font = new Font("Segoe UI", 8.25F),
+                    ForeColor = folder == MailFolderType.Inbox ? Color.FromArgb(0, 102, 204) : Color.FromArgb(100, 105, 115),
+                    Margin = new Padding(6, 7, 4, 6),
+                    Anchor = AnchorStyles.Left
+                };
+
+                var numDays = new NumericUpDown
+                {
+                    Width = 82,
+                    Height = 26,
+                    Minimum = 1,
+                    Maximum = 3650,
+                    Increment = 1,
+                    Value = 30,
+                    Font = new Font("Segoe UI", 9F),
+                    Margin = new Padding(6, 4, 6, 4),
+                    Anchor = AnchorStyles.Left
+                };
+
+                var chkForever = new CheckBox
+                {
+                    Text = Lang.T(StringKeys.SettingsDbColForever),
+                    AutoSize = true,
+                    Font = new Font("Segoe UI", 8.5F),
+                    ForeColor = Color.FromArgb(50, 50, 50),
+                    Margin = new Padding(6, 6, 4, 6),
+                    Anchor = AnchorStyles.Left,
+                    Cursor = Cursors.Hand
+                };
+                chkForever.CheckedChanged += (s, e) => UpdateDbControlsEnabledState();
+
+                var lblCached = new Label
+                {
+                    Text = Lang.Format(StringKeys.SettingsDbFolderCachedCount, 0),
+                    Dock = DockStyle.Fill,
+                    AutoSize = true,
+                    Font = new Font("Segoe UI", 8.25F),
+                    ForeColor = Color.FromArgb(80, 95, 115),
+                    TextAlign = ContentAlignment.MiddleRight,
+                    Padding = new Padding(4, 6, 8, 6)
+                };
+
+                _dbFolderRows[folder] = new DbFolderRowControls
+                {
+                    Folder = folder,
+                    ChkEnabled = chkEnabled,
+                    LblScope = lblScope,
+                    NumDays = numDays,
+                    ChkForever = chkForever,
+                    LblCached = lblCached
+                };
+
+                _tblDbFolders.Controls.Add(chkEnabled, 0, rowIdx);
+                _tblDbFolders.Controls.Add(lblScope, 1, rowIdx);
+                _tblDbFolders.Controls.Add(numDays, 2, rowIdx);
+                _tblDbFolders.Controls.Add(chkForever, 3, rowIdx);
+                _tblDbFolders.Controls.Add(lblCached, 4, rowIdx);
+            }
+
+            var rowDbRetentionPresets = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 10)
+            };
+
+            _lblDbApplyAllPresets = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsDbApplyAllPresets),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.25F, FontStyle.Italic),
+                ForeColor = Color.FromArgb(90, 90, 90),
+                Margin = new Padding(0, 5, 8, 2)
+            };
+
+            _btnDbPreset7d = CreateDbRetentionPresetChip(Lang.T(StringKeys.SettingsDbRetention7d), 7);
+            _btnDbPreset14d = CreateDbRetentionPresetChip(Lang.T(StringKeys.SettingsDbRetention14d), 14);
+            _btnDbPreset30d = CreateDbRetentionPresetChip(Lang.T(StringKeys.SettingsDbRetention30d), 30);
+            _btnDbPreset90d = CreateDbRetentionPresetChip(Lang.T(StringKeys.SettingsDbRetention90d), 90);
+            _btnDbPreset365d = CreateDbRetentionPresetChip(Lang.T(StringKeys.SettingsDbRetention365d), 365);
+            _btnDbPresetForever = CreateDbRetentionPresetChip(Lang.T(StringKeys.SettingsDbRetentionForever), 0);
+
+            rowDbRetentionPresets.Controls.Add(_lblDbApplyAllPresets);
+            rowDbRetentionPresets.Controls.Add(_btnDbPreset7d);
+            rowDbRetentionPresets.Controls.Add(_btnDbPreset14d);
+            rowDbRetentionPresets.Controls.Add(_btnDbPreset30d);
+            rowDbRetentionPresets.Controls.Add(_btnDbPreset90d);
+            rowDbRetentionPresets.Controls.Add(_btnDbPreset365d);
+            rowDbRetentionPresets.Controls.Add(_btnDbPresetForever);
+
+            _lblDbRotationHeader = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsDbKeyRotationHeader),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(40, 40, 40),
+                Margin = new Padding(0, 2, 0, 2)
+            };
+
+            _lblDbRotationDesc = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsDbKeyRotationDesc),
+                AutoSize = false,
+                Width = ContentW - 32,
+                Height = 32,
+                Font = new Font("Segoe UI", 8.25F),
+                ForeColor = Color.FromArgb(100, 100, 100),
+                Margin = new Padding(0, 0, 0, 6)
+            };
+
+            var rowDbRotation = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+
+            _numDbRotationDays = new NumericUpDown
+            {
+                Width = 100,
+                Height = 28,
+                Minimum = 1,
+                Maximum = 365,
+                Increment = 1,
+                Value = 30,
+                Font = new Font("Segoe UI", 9.5F)
+            };
+
+            _chkDbRotationManual = new CheckBox
+            {
+                Text = Lang.T(StringKeys.SettingsDbKeyRotationManual),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9F),
+                ForeColor = Color.FromArgb(50, 50, 50),
+                Margin = new Padding(12, 4, 0, 0),
+                Cursor = Cursors.Hand
+            };
+            _chkDbRotationManual.CheckedChanged += (s, e) => UpdateDbControlsEnabledState();
+
+            rowDbRotation.Controls.Add(_numDbRotationDays);
+            rowDbRotation.Controls.Add(_chkDbRotationManual);
+
+            _lblDbStats = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsDbStatsEmpty),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Italic),
+                ForeColor = Color.FromArgb(65, 85, 110),
+                Margin = new Padding(0, 2, 0, 8)
+            };
+
+            var rowDbActions = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 2)
+            };
+
+            _btnRotateDbKey = new Button
+            {
+                Text = Lang.T(StringKeys.SettingsDbBtnRotateKey),
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(10, 4, 10, 4),
+                Margin = new Padding(0, 0, 8, 4),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand
+            };
+            _btnRotateDbKey.Click += OnRotateDbKeyClick;
+
+            _btnCompactDb = new Button
+            {
+                Text = Lang.T(StringKeys.SettingsDbBtnCompact),
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(10, 4, 10, 4),
+                Margin = new Padding(0, 0, 8, 4),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand
+            };
+            _btnCompactDb.Click += OnCompactDbClick;
+
+            _btnClearDb = new Button
+            {
+                Text = Lang.T(StringKeys.SettingsDbBtnClear),
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(10, 4, 10, 4),
+                Margin = new Padding(0, 0, 0, 4),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand
+            };
+            _btnClearDb.Click += OnClearDbClick;
+
+            rowDbActions.Controls.Add(_btnRotateDbKey);
+            rowDbActions.Controls.Add(_btnCompactDb);
+            rowDbActions.Controls.Add(_btnClearDb);
+
+            pnlDatabaseCard.Controls.Add(_lblSecDatabase);
+            pnlDatabaseCard.Controls.Add(_chkEnableMailDb);
+            pnlDatabaseCard.Controls.Add(_lblDbRetentionHeader);
+            pnlDatabaseCard.Controls.Add(_lblDbRetentionDesc);
+            pnlDatabaseCard.Controls.Add(_tblDbFolders);
+            pnlDatabaseCard.Controls.Add(rowDbRetentionPresets);
+            pnlDatabaseCard.Controls.Add(_lblDbRotationHeader);
+            pnlDatabaseCard.Controls.Add(_lblDbRotationDesc);
+            pnlDatabaseCard.Controls.Add(rowDbRotation);
+            pnlDatabaseCard.Controls.Add(_lblDbStats);
+            pnlDatabaseCard.Controls.Add(rowDbActions);
+
             // ==================== 2.5. Language & Region Section ====================
             var pnlLangCard = CreateCardPanel(ContentW);
             _lblSecLanguage = CreateSectionHeader(Lang.T(StringKeys.SettingsSecLanguage));
@@ -1428,6 +1793,7 @@ namespace KerkenezMail.UI.Tabs
             _mainFlow.Controls.Add(pnlLangCard);
             _mainFlow.Controls.Add(pnlEmailCard);
             _mainFlow.Controls.Add(pnlAttachmentCard);
+            _mainFlow.Controls.Add(pnlDatabaseCard);
             _mainFlow.Controls.Add(pnlUiCard);
             _mainFlow.Controls.Add(pnlTrayCard);
             _mainFlow.Controls.Add(pnlPromptCard);
@@ -1659,6 +2025,37 @@ namespace KerkenezMail.UI.Tabs
             _cboMultiSelectPreview.SelectedIndex = string.Equals(s.MultiSelectPreview, "FirstSelected", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
             _txtAttachmentDownloadPath.Text = s.GetEffectiveAttachmentDownloadPath();
 
+            // Local Encrypted Mail Database settings
+            _chkEnableMailDb.Checked = s.EnableMailDatabase;
+            foreach (var kv in _dbFolderRows)
+            {
+                var rule = s.GetFolderCacheRule(kv.Key);
+                var row = kv.Value;
+                row.ChkEnabled.Checked = rule.Enabled;
+                if (rule.RetentionDays <= 0)
+                {
+                    row.ChkForever.Checked = true;
+                    row.NumDays.Value = 30;
+                }
+                else
+                {
+                    row.ChkForever.Checked = false;
+                    row.NumDays.Value = Math.Max(row.NumDays.Minimum, Math.Min(row.NumDays.Maximum, rule.RetentionDays));
+                }
+            }
+            if (s.MailDbKeyRotationDays <= 0)
+            {
+                _chkDbRotationManual.Checked = true;
+                _numDbRotationDays.Value = 30;
+            }
+            else
+            {
+                _chkDbRotationManual.Checked = false;
+                _numDbRotationDays.Value = Math.Max(_numDbRotationDays.Minimum, Math.Min(_numDbRotationDays.Maximum, s.MailDbKeyRotationDays));
+            }
+            UpdateDbControlsEnabledState();
+            RefreshDbStatsLabel();
+
             // UI & Layout settings
             _chkCollapseSidebarByDefault.Checked = s.CollapseSidebarByDefault;
             decimal wScale = (decimal)(s.WindowWidthScale > 0.1 && s.WindowWidthScale <= 1.0 ? s.WindowWidthScale * 100.0 : 60.0);
@@ -1796,6 +2193,39 @@ namespace KerkenezMail.UI.Tabs
             if (_btnBrowsePath != null) _btnBrowsePath.Text = Lang.T(StringKeys.SettingsBrowse);
             if (_btnResetPath != null) _btnResetPath.Text = Lang.T(StringKeys.SettingsDefault);
 
+            // 2C. Local Encrypted Mail Database
+            if (_lblSecDatabase != null) _lblSecDatabase.Text = Lang.T(StringKeys.SettingsSecDatabase);
+            if (_chkEnableMailDb != null) _chkEnableMailDb.Text = Lang.T(StringKeys.SettingsDbEnable);
+            if (_lblDbRetentionHeader != null) _lblDbRetentionHeader.Text = Lang.T(StringKeys.SettingsDbRetentionHeader);
+            if (_lblDbRetentionDesc != null) _lblDbRetentionDesc.Text = Lang.T(StringKeys.SettingsDbRetentionDesc);
+            if (_lblDbColFolder != null) _lblDbColFolder.Text = Lang.T(StringKeys.SettingsDbColFolder);
+            if (_lblDbColScope != null) _lblDbColScope.Text = Lang.T(StringKeys.SettingsDbColScope);
+            if (_lblDbColDays != null) _lblDbColDays.Text = Lang.T(StringKeys.SettingsDbColDays);
+            if (_lblDbColForever != null) _lblDbColForever.Text = Lang.T(StringKeys.SettingsDbColForever);
+            if (_lblDbColCached != null) _lblDbColCached.Text = Lang.T(StringKeys.SettingsDbColCached);
+            foreach (var kv in _dbFolderRows)
+            {
+                kv.Value.ChkEnabled.Text = kv.Key.GetDisplayName();
+                kv.Value.LblScope.Text = kv.Key == MailFolderType.Inbox
+                    ? Lang.T(StringKeys.SettingsDbScopeUiAndDaemon)
+                    : Lang.T(StringKeys.SettingsDbScopeUiOnly);
+                kv.Value.ChkForever.Text = Lang.T(StringKeys.SettingsDbColForever);
+            }
+            if (_lblDbApplyAllPresets != null) _lblDbApplyAllPresets.Text = Lang.T(StringKeys.SettingsDbApplyAllPresets);
+            if (_btnDbPreset7d != null) _btnDbPreset7d.Text = Lang.T(StringKeys.SettingsDbRetention7d);
+            if (_btnDbPreset14d != null) _btnDbPreset14d.Text = Lang.T(StringKeys.SettingsDbRetention14d);
+            if (_btnDbPreset30d != null) _btnDbPreset30d.Text = Lang.T(StringKeys.SettingsDbRetention30d);
+            if (_btnDbPreset90d != null) _btnDbPreset90d.Text = Lang.T(StringKeys.SettingsDbRetention90d);
+            if (_btnDbPreset365d != null) _btnDbPreset365d.Text = Lang.T(StringKeys.SettingsDbRetention365d);
+            if (_btnDbPresetForever != null) _btnDbPresetForever.Text = Lang.T(StringKeys.SettingsDbRetentionForever);
+            if (_lblDbRotationHeader != null) _lblDbRotationHeader.Text = Lang.T(StringKeys.SettingsDbKeyRotationHeader);
+            if (_lblDbRotationDesc != null) _lblDbRotationDesc.Text = Lang.T(StringKeys.SettingsDbKeyRotationDesc);
+            if (_chkDbRotationManual != null) _chkDbRotationManual.Text = Lang.T(StringKeys.SettingsDbKeyRotationManual);
+            if (_btnRotateDbKey != null) _btnRotateDbKey.Text = Lang.T(StringKeys.SettingsDbBtnRotateKey);
+            if (_btnCompactDb != null) _btnCompactDb.Text = Lang.T(StringKeys.SettingsDbBtnCompact);
+            if (_btnClearDb != null) _btnClearDb.Text = Lang.T(StringKeys.SettingsDbBtnClear);
+            RefreshDbStatsLabel();
+
             // 3. UI & Layout
             if (_lblSecUi != null) _lblSecUi.Text = Lang.T(StringKeys.SettingsSecUi);
             if (_chkCollapseSidebarByDefault != null) _chkCollapseSidebarByDefault.Text = Lang.T(StringKeys.SettingsCollapseSidebar);
@@ -1862,6 +2292,240 @@ namespace KerkenezMail.UI.Tabs
                 }
             };
             return btn;
+        }
+
+        private Button CreateDbRetentionPresetChip(string text, int days)
+        {
+            var btn = new Button
+            {
+                Text = text,
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(6, 2, 6, 2),
+                Margin = new Padding(0, 0, 6, 2),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand,
+                Font = new Font("Segoe UI", 8.25F)
+            };
+            btn.Click += (s, e) =>
+            {
+                foreach (var row in _dbFolderRows.Values)
+                {
+                    if (!row.ChkEnabled.Checked) continue;
+                    if (days <= 0)
+                    {
+                        row.ChkForever.Checked = true;
+                    }
+                    else
+                    {
+                        row.ChkForever.Checked = false;
+                        row.NumDays.Value = Math.Max(row.NumDays.Minimum, Math.Min(row.NumDays.Maximum, days));
+                    }
+                }
+            };
+            return btn;
+        }
+
+        private void UpdateDbControlsEnabledState()
+        {
+            if (_chkEnableMailDb == null) return;
+            bool dbEnabled = _chkEnableMailDb.Checked;
+
+            foreach (var kv in _dbFolderRows)
+            {
+                var row = kv.Value;
+                row.ChkEnabled.Enabled = dbEnabled;
+                bool rowEnabled = dbEnabled && row.ChkEnabled.Checked;
+                row.ChkForever.Enabled = rowEnabled;
+                row.NumDays.Enabled = rowEnabled && !row.ChkForever.Checked;
+                row.LblScope.ForeColor = !rowEnabled
+                    ? Color.FromArgb(165, 165, 165)
+                    : (kv.Key == MailFolderType.Inbox ? Color.FromArgb(0, 102, 204) : Color.FromArgb(100, 105, 115));
+                row.LblCached.ForeColor = dbEnabled
+                    ? Color.FromArgb(80, 95, 115)
+                    : Color.FromArgb(165, 165, 165);
+            }
+
+            if (_lblDbApplyAllPresets != null) _lblDbApplyAllPresets.Enabled = dbEnabled;
+            _btnDbPreset7d.Enabled = dbEnabled;
+            _btnDbPreset14d.Enabled = dbEnabled;
+            _btnDbPreset30d.Enabled = dbEnabled;
+            _btnDbPreset90d.Enabled = dbEnabled;
+            _btnDbPreset365d.Enabled = dbEnabled;
+            _btnDbPresetForever.Enabled = dbEnabled;
+
+            _numDbRotationDays.Enabled = dbEnabled && !_chkDbRotationManual.Checked;
+            _chkDbRotationManual.Enabled = dbEnabled;
+
+            _btnRotateDbKey.Enabled = _mailDb != null && dbEnabled;
+            _btnCompactDb.Enabled = _mailDb != null;
+            _btnClearDb.Enabled = _mailDb != null;
+        }
+
+        private Dictionary<MailFolderType, MailFolderCacheRule> BuildCurrentUiFolderRules()
+        {
+            var rules = new Dictionary<MailFolderType, MailFolderCacheRule>();
+            foreach (var kv in _dbFolderRows)
+            {
+                var row = kv.Value;
+                rules[kv.Key] = new MailFolderCacheRule
+                {
+                    Enabled = row.ChkEnabled.Checked,
+                    RetentionDays = row.ChkForever.Checked ? 0 : (int)row.NumDays.Value
+                };
+            }
+            return rules;
+        }
+
+        private void RefreshDbStatsLabel()
+        {
+            if (_lblDbStats == null || this.IsDisposed) return;
+            if (_mailDb == null)
+            {
+                _lblDbStats.Text = Lang.T(StringKeys.SettingsDbStatsEmpty);
+                foreach (var kv in _dbFolderRows)
+                {
+                    kv.Value.LblCached.Text = Lang.Format(StringKeys.SettingsDbFolderCachedCount, 0);
+                }
+                return;
+            }
+
+            try
+            {
+                var stats = _mailDb.GetStats();
+                foreach (var kv in _dbFolderRows)
+                {
+                    int folderCount = stats.FolderCounts != null && stats.FolderCounts.TryGetValue(kv.Key, out int c) ? c : 0;
+                    kv.Value.LblCached.Text = Lang.Format(StringKeys.SettingsDbFolderCachedCount, folderCount);
+                }
+
+                if (!stats.Exists && stats.ActiveKeyId <= 0)
+                {
+                    _lblDbStats.Text = Lang.T(StringKeys.SettingsDbStatsEmpty);
+                    return;
+                }
+
+                string sizeText = stats.DatabaseSizeBytes < 1024 * 1024
+                    ? $"{stats.DatabaseSizeBytes / 1024.0:F1} KB"
+                    : $"{stats.DatabaseSizeBytes / (1024.0 * 1024.0):F2} MB";
+
+                string rotDate = stats.LastKeyRotationUtc.HasValue
+                    ? stats.LastKeyRotationUtc.Value.ToLocalTime().ToString("dd/MM/yyyy HH:mm")
+                    : "-";
+
+                _lblDbStats.Text = Lang.Format(
+                    StringKeys.SettingsDbStatsFormat,
+                    stats.TotalEmails,
+                    sizeText,
+                    Math.Max(1, stats.ActiveKeyId),
+                    rotDate);
+            }
+            catch
+            {
+                _lblDbStats.Text = Lang.T(StringKeys.SettingsDbStatsEmpty);
+            }
+        }
+
+        private async void OnRotateDbKeyClick(object? sender, EventArgs e)
+        {
+            if (_mailDb == null) return;
+            _btnRotateDbKey.Enabled = false;
+            try
+            {
+                int rotationDays = _chkDbRotationManual.Checked ? 0 : (int)_numDbRotationDays.Value;
+                var (rotated, rows) = await Task.Run(() => _mailDb.RotateEncryptionKey(force: true, rotationDays: rotationDays, logger: _logger));
+                RefreshDbStatsLabel();
+                var stats = _mailDb.GetStats();
+                if (rotated || stats.ActiveKeyId > 0)
+                {
+                    MessageBox.Show(
+                        Lang.Format(StringKeys.SettingsDbRotateSuccess, rows, Math.Max(1, stats.ActiveKeyId)),
+                        Lang.T(StringKeys.CommonSuccess),
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, Lang.T(StringKeys.CommonError), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                UpdateDbControlsEnabledState();
+            }
+        }
+
+        private async void OnCompactDbClick(object? sender, EventArgs e)
+        {
+            if (_mailDb == null) return;
+            _btnCompactDb.Enabled = false;
+            try
+            {
+                var uiRules = BuildCurrentUiFolderRules();
+                var pruneRes = await Task.Run(() =>
+                {
+                    var p = _mailDb.PruneByFolderRules(uiRules, removeDisabledFolders: true);
+                    _mailDb.CompactDatabase();
+                    return p;
+                });
+
+                RefreshDbStatsLabel();
+                _logger.Report($"[✓] [DB] Pruned {pruneRes.TotalDeleted} expired/disabled email(s) and compacted database.");
+                if (pruneRes.TotalDeleted > 0)
+                {
+                    DatabaseChanged?.Invoke();
+                }
+
+                MessageBox.Show(
+                    Lang.Format(StringKeys.SettingsDbCompactSuccess, pruneRes.TotalDeleted),
+                    Lang.T(StringKeys.CommonSuccess),
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, Lang.T(StringKeys.CommonError), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                UpdateDbControlsEnabledState();
+            }
+        }
+
+        private async void OnClearDbClick(object? sender, EventArgs e)
+        {
+            if (_mailDb == null) return;
+            if (MessageBox.Show(
+                Lang.T(StringKeys.SettingsDbClearConfirm),
+                Lang.T(StringKeys.CommonWarning),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question) != DialogResult.Yes)
+            {
+                return;
+            }
+
+            _btnClearDb.Enabled = false;
+            try
+            {
+                await Task.Run(() => _mailDb.ClearAllEmails());
+                RefreshDbStatsLabel();
+                _logger.Report("[✓] [DB] Cleared all cached emails from encrypted database.");
+                DatabaseChanged?.Invoke();
+                MessageBox.Show(
+                    Lang.T(StringKeys.SettingsDbClearSuccess),
+                    Lang.T(StringKeys.CommonSuccess),
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, Lang.T(StringKeys.CommonError), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                UpdateDbControlsEnabledState();
+            }
         }
 
         private Button CreatePresetChip(string text, decimal widthVal, decimal heightVal)
@@ -2195,6 +2859,26 @@ namespace KerkenezMail.UI.Tabs
             s.MultiSelectPreview = _cboMultiSelectPreview.SelectedIndex == 1 ? "FirstSelected" : "LastSelected";
             s.AttachmentDownloadPath = _txtAttachmentDownloadPath.Text.Trim();
 
+            // Local Encrypted Mail Database settings
+            bool prevEnableDb = s.EnableMailDatabase;
+            var prevRules = s.GetAllFolderCacheRules();
+
+            s.EnableMailDatabase = _chkEnableMailDb.Checked;
+            var newRules = BuildCurrentUiFolderRules();
+            bool rulesChanged = prevEnableDb != s.EnableMailDatabase;
+            foreach (var kv in newRules)
+            {
+                if (!prevRules.TryGetValue(kv.Key, out var oldRule) ||
+                    oldRule.Enabled != kv.Value.Enabled ||
+                    oldRule.RetentionDays != kv.Value.RetentionDays)
+                {
+                    rulesChanged = true;
+                }
+                s.SetFolderCacheRule(kv.Key, kv.Value.Enabled, kv.Value.RetentionDays);
+            }
+            s.MailDbKeyRotationDays = _chkDbRotationManual.Checked ? 0 : (int)_numDbRotationDays.Value;
+            _lastSaveChangedDbSettings = rulesChanged;
+
             // UI & Layout settings
             s.CollapseSidebarByDefault = _chkCollapseSidebarByDefault.Checked;
             s.WindowWidthScale = (double)_numWindowWidthScale.Value / 100.0;
@@ -2230,12 +2914,44 @@ namespace KerkenezMail.UI.Tabs
         private async void OnSaveSettingsClick(object? sender, EventArgs e)
         {
             SaveCurrentValuesToConfig();
+            bool dbSettingsChanged = _lastSaveChangedDbSettings;
+
+            if (_mailDb != null && _configService.Settings.EnableMailDatabase)
+            {
+                var rules = _configService.Settings.GetAllFolderCacheRules();
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        var pruneRes = _mailDb.PruneByFolderRules(rules, removeDisabledFolders: true);
+                        if (pruneRes.TotalDeleted > 0)
+                        {
+                            _logger.Report($"[✓] [DB] Pruned {pruneRes.TotalDeleted} expired/disabled email(s) after settings update.");
+                        }
+
+                        if ((pruneRes.TotalDeleted > 0 || dbSettingsChanged) && !this.IsDisposed && this.IsHandleCreated)
+                        {
+                            this.BeginInvoke(new Action(() =>
+                            {
+                                RefreshDbStatsLabel();
+                                DatabaseChanged?.Invoke();
+                            }));
+                        }
+                    }
+                    catch { }
+                });
+            }
+            else if (dbSettingsChanged)
+            {
+                DatabaseChanged?.Invoke();
+            }
 
             if (_chkAlwaysKeepOn.Checked)
             {
                 await EnsureTrayDaemonRunningAsync(restart: false);
             }
 
+            RefreshDbStatsLabel();
             MessageBox.Show(Lang.T(StringKeys.SettingsSavedToast), Lang.T(StringKeys.CommonSuccess), MessageBoxButtons.OK, MessageBoxIcon.Information);
             _logger.Report("[✓] Configuration saved to config.json.");
             SettingsSaved?.Invoke();

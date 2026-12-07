@@ -431,7 +431,7 @@ public sealed class SpanishLanguage : BaseLanguage
    The UI will simply display the English string for any missing key.
 
 4. **Available Keys Reference:**
-   All official keys are declared in [`StringKeys.cs`](file:///c:/Users/Ismail/Programs/ProgramFiles/EmailSummerizer-dev/Languages/StringKeys.cs). Refer to [`EnglishLanguage.cs`](file:///c:/Users/Ismail/Programs/ProgramFiles/EmailSummerizer-dev/Languages/EnglishLanguage.cs) to see the reference baseline translations.
+   All official keys are declared in [`StringKeys.cs`](StringKeys.cs). Refer to [`EnglishLanguage.cs`](EnglishLanguage.cs) to see the reference baseline translations.
 
 ---
 

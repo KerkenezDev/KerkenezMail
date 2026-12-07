@@ -13,6 +13,7 @@ namespace KerkenezMail.UI.Tabs
     {
         private readonly ConfigService _configService;
         private readonly ImapService _imapService;
+        private readonly MailDatabaseService? _mailDb;
         private readonly IProgress<string> _logger;
 
         private FlowLayoutPanel _pnlCards = null!;
@@ -24,10 +25,11 @@ namespace KerkenezMail.UI.Tabs
 
         public event Action? AccountsChanged;
 
-        public AccountsView(ConfigService configService, ImapService imapService, IProgress<string> logger)
+        public AccountsView(ConfigService configService, ImapService imapService, IProgress<string> logger, MailDatabaseService? mailDb = null)
         {
             _configService = configService;
             _imapService = imapService;
+            _mailDb = mailDb;
             _logger = logger;
 
             InitializeComponent();
@@ -354,6 +356,9 @@ namespace KerkenezMail.UI.Tabs
                 if (dlg.ShowDialog(this.FindForm()) == DialogResult.OK)
                 {
                     var updated = dlg.ResultAccount;
+                    bool identityChanged = !string.Equals(account.Email, updated.Email, StringComparison.OrdinalIgnoreCase) ||
+                                           !string.Equals(account.Host, updated.Host, StringComparison.OrdinalIgnoreCase);
+
                     account.Name = updated.Name;
                     account.Email = updated.Email;
                     account.AppPassword = updated.AppPassword;
@@ -375,6 +380,11 @@ namespace KerkenezMail.UI.Tabs
                     else accounts.Add(account);
 
                     _configService.SaveAccounts(accounts);
+                    if (identityChanged && _mailDb != null)
+                    {
+                        _mailDb.DeleteAccountData(account.Id);
+                        _logger.Report($"[*] [DB] Cleared cached emails for account \"{account.Name}\".");
+                    }
                     LoadAccounts();
                     AccountsChanged?.Invoke();
                 }
@@ -399,6 +409,11 @@ namespace KerkenezMail.UI.Tabs
                     var accounts = _configService.GetAccounts();
                     accounts.RemoveAll(a => a.Id == account.Id);
                     _configService.SaveAccounts(accounts);
+                    if (_mailDb != null)
+                    {
+                        _mailDb.DeleteAccountData(account.Id);
+                        _logger.Report($"[*] [DB] Cleared cached emails for deleted account \"{account.Name}\" ({account.Email}).");
+                    }
                     LoadAccounts();
                     AccountsChanged?.Invoke();
                 }

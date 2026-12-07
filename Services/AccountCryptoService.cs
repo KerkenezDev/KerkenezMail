@@ -131,6 +131,7 @@ namespace KerkenezMail.Services
                     var accounts = JsonSerializer.Deserialize<List<EmailAccount>>(json, JsonOptions);
                     if (accounts != null)
                     {
+                        ApplyDeterministicMissingIds(json, accounts);
                         return accounts;
                     }
                 }
@@ -142,6 +143,55 @@ namespace KerkenezMail.Services
 
             System.Diagnostics.Debug.WriteLine("[AccountCryptoService] Decryption failed for all candidate entropies.");
             return new List<EmailAccount>();
+        }
+
+        private static void ApplyDeterministicMissingIds(string json, List<EmailAccount> accounts)
+        {
+            if (accounts.Count == 0 || string.IsNullOrWhiteSpace(json)) return;
+
+            try
+            {
+                var docOptions = new JsonDocumentOptions
+                {
+                    AllowTrailingCommas = true,
+                    CommentHandling = JsonCommentHandling.Skip
+                };
+                using var doc = JsonDocument.Parse(json, docOptions);
+                if (doc.RootElement.ValueKind != JsonValueKind.Array) return;
+
+                int idx = 0;
+                foreach (var elem in doc.RootElement.EnumerateArray())
+                {
+                    if (idx >= accounts.Count) break;
+                    var acc = accounts[idx++];
+                    if (elem.ValueKind != JsonValueKind.Object) continue;
+
+                    bool hasNonEmptyId = false;
+                    foreach (var prop in elem.EnumerateObject())
+                    {
+                        if (string.Equals(prop.Name, "Id", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (prop.Value.ValueKind == JsonValueKind.String &&
+                                !string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                            {
+                                hasNonEmptyId = true;
+                            }
+                            break;
+                        }
+                    }
+
+                    if (!hasNonEmptyId && (!string.IsNullOrWhiteSpace(acc.Email) || !string.IsNullOrWhiteSpace(acc.Host)))
+                    {
+                        string keyInput = $"{acc.Email?.Trim().ToLowerInvariant()}|{acc.Host?.Trim().ToLowerInvariant()}";
+                        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(keyInput));
+                        acc.Id = Convert.ToHexString(hash, 0, 16).ToLowerInvariant();
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore fallback failure; EmailAccount default Id remains populated.
+            }
         }
 
         /// <summary>
