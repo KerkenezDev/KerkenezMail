@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using KerkenezMail.Languages;
@@ -15,10 +16,13 @@ namespace KerkenezMail.UI
     public class MainForm : Form
     {
         private readonly ConfigService _configService;
+        private readonly MailDatabaseService _mailDb;
         private readonly ImapService _imapService;
         private readonly LlamaServerManager _llamaManager;
         private readonly LlmSummarizerService _llmService;
         private LiveImapService _liveImapService = null!;
+        private EventWaitHandle? _dbChangeEvent;
+        private RegisteredWaitHandle? _dbChangeWait;
 
         private SidebarNav _sidebar = null!;
         private Panel _contentPanel = null!;
@@ -31,6 +35,7 @@ namespace KerkenezMail.UI
         private SettingsView _settingsView = null!;
         private LogsView _logsView = null!;
         private SendMailView? _sendMailView;
+        private IProgress<string> _logger = null!;
 
         private readonly SmtpService _smtpService;
         private readonly bool _isFirstLaunch;
@@ -43,12 +48,17 @@ namespace KerkenezMail.UI
 
             // Initialize Core Services
             _configService = configService ?? new ConfigService();
+            _mailDb = new MailDatabaseService(
+                ConfigService.MailDatabaseFilePath,
+                new MailDbKeyVaultService(ConfigService.MailDbKeyFilePath),
+                isDaemonMode: false);
             _imapService = new ImapService();
             _smtpService = new SmtpService();
             _llamaManager = new LlamaServerManager();
             _llmService = new LlmSummarizerService();
 
             InitializeComponent();
+            InitializeExternalDbChangeListener();
             Microsoft.Win32.SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
             string modelName = _configService.Settings.GetBackendDisplayName();
             UpdateStatusStrip(Lang.Format(StringKeys.StatusReadyBackend, modelName), Lang.T(StringKeys.StatusReady));
@@ -77,7 +87,34 @@ namespace KerkenezMail.UI
                     catch { }
                 }
 
-                await _summariesView.FetchAndAutoSummarizeAsync();
+                if (_configService.Settings.EnableMailDatabase)
+                {
+                    var folderRules = _configService.Settings.GetAllFolderCacheRules();
+                    int rotationDays = _configService.Settings.MailDbKeyRotationDays;
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            var pruneRes = _mailDb.PruneByFolderRules(folderRules, removeDisabledFolders: true);
+                            if (pruneRes.TotalDeleted > 0)
+                            {
+                                string breakdown = string.Join(", ", pruneRes.DeletedByFolder.Select(kv => $"{kv.Key.GetDisplayName()}: {kv.Value}"));
+                                _logger.Report($"[✓] [DB] Startup prune removed {pruneRes.TotalDeleted} expired/disabled email(s) ({breakdown}).");
+                            }
+
+                            _mailDb.RotateEncryptionKey(
+                                force: false,
+                                rotationDays: rotationDays,
+                                logger: _logger);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.Report($"[!] [DB] Startup maintenance error: {ex.Message}");
+                        }
+                    });
+                }
+
+                await _summariesView.InitializeFromDatabaseAndSyncAsync();
             };
 
             LanguageManager.Instance.LanguageChanged += (s, e) => ApplyLocalization();
@@ -172,29 +209,35 @@ namespace KerkenezMail.UI
 
             // 2. Logs View & Progress Logger
             _logsView = new LogsView();
-            var logger = new Progress<string>(msg => _logsView.AppendLog(msg));
+            _logger = new Progress<string>(msg => _logsView.AppendLog(msg));
+            var logger = _logger;
 
             // Initialize Live IMAP Service
             _liveImapService = new LiveImapService(_configService, logger);
             _liveImapService.NewEmailDetected += OnLiveImapNewEmailDetected;
 
             // 3. Tab Views
-            _summariesView = new SummariesView(_configService, _imapService, _llamaManager, _llmService, logger);
+            _summariesView = new SummariesView(_configService, _imapService, _llamaManager, _llmService, logger, _mailDb);
             _summariesView.StatusUpdated += (status, vram) => UpdateStatusStrip(status, vram);
             _summariesView.ReplyRequested += (s, email) => OpenReplyScreen(email);
 
-            _accountsView = new AccountsView(_configService, _imapService, logger);
+            _accountsView = new AccountsView(_configService, _imapService, logger, _mailDb);
             _accountsView.AccountsChanged += () =>
             {
                 _summariesView.RefreshAccountFilter();
+                _summariesView.ReloadCurrentFolderFromDatabase();
                 UpdateMetrics();
             };
 
-            _settingsView = new SettingsView(_configService, _llmService, logger);
+            _settingsView = new SettingsView(_configService, _llmService, logger, _mailDb);
             _settingsView.SettingsSaved += () =>
             {
                 _summariesView.ApplyAiModeLayout();
                 UpdateMetrics();
+            };
+            _settingsView.DatabaseChanged += () =>
+            {
+                _summariesView.ReloadAfterDatabaseChange();
             };
 
             // 4. Content Panel (Holds active view)
@@ -349,12 +392,17 @@ namespace KerkenezMail.UI
                 };
                 _sendMailView.EmailSentSuccessfully += (s, e) =>
                 {
+                    _summariesView.InvalidateFolderSync(MailFolderType.Sent);
                     _sidebar.SelectedIndex = 0;
                     ShowTab(0);
                 };
                 _sendMailView.PopOutRequested += (s, e) =>
                 {
                     var popoutForm = new SendMailForm(_configService, _smtpService);
+                    popoutForm.MailView.EmailSentSuccessfully += (ps, pe) =>
+                    {
+                        _summariesView.InvalidateFolderSync(MailFolderType.Sent);
+                    };
                     _sidebar.SelectedIndex = 0;
                     ShowTab(0);
                     popoutForm.Show(this);
@@ -490,6 +538,8 @@ namespace KerkenezMail.UI
                     {
                         _isClosingFlushDone = true;
                         _llamaManager.Stop();
+                        _mailDb.CheckpointOnShutdown();
+                        MailDatabaseService.ReleaseNativePools();
                         ConfigService.CleanTempFolder();
                         if (!this.IsDisposed && this.IsHandleCreated)
                         {
@@ -517,7 +567,40 @@ namespace KerkenezMail.UI
 
             base.OnFormClosing(e);
             _llamaManager.Stop();
+            _mailDb.CheckpointOnShutdown();
+            MailDatabaseService.ReleaseNativePools();
             ConfigService.CleanTempFolder();
+        }
+
+        private void InitializeExternalDbChangeListener()
+        {
+            try
+            {
+                _dbChangeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, MailDatabaseService.ExternalChangeEventName);
+                _dbChangeWait = ThreadPool.RegisterWaitForSingleObject(
+                    _dbChangeEvent,
+                    (state, timedOut) =>
+                    {
+                        if (!timedOut && !this.IsDisposed && this.IsHandleCreated)
+                        {
+                            try
+                            {
+                                this.BeginInvoke(new Action(async () =>
+                                {
+                                    if (!this.IsDisposed)
+                                    {
+                                        await _summariesView.MergeNewEmailsFromDatabaseAsync(MailFolderType.Inbox);
+                                    }
+                                }));
+                            }
+                            catch { }
+                        }
+                    },
+                    null,
+                    -1,
+                    false);
+            }
+            catch { }
         }
 
         public void ApplyLocalization()
@@ -531,9 +614,16 @@ namespace KerkenezMail.UI
         {
             if (disposing)
             {
+                try { _dbChangeWait?.Unregister(null); } catch { }
+                _dbChangeWait = null;
+                try { _dbChangeEvent?.Dispose(); } catch { }
+                _dbChangeEvent = null;
+
                 _summariesView?.CancelRunningOperations();
                 _liveImapService?.Dispose();
                 _llamaManager?.Dispose();
+                _mailDb?.CheckpointOnShutdown();
+                MailDatabaseService.ReleaseNativePools();
                 ConfigService.CleanTempFolder();
             }
             base.Dispose(disposing);

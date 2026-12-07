@@ -21,6 +21,8 @@ namespace KerkenezMail.Services
 
         public static readonly string ConfigFilePath = Path.Combine(AppDataFolder, "config.json");
         public static readonly string AccountsFilePath = Path.Combine(SuiteFolder, "accounts.dat");
+        public static readonly string MailDatabaseFilePath = Path.Combine(AppDataFolder, "mailcache.db");
+        public static readonly string MailDbKeyFilePath = Path.Combine(AppDataFolder, "dbkey.dat");
 
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
@@ -165,6 +167,51 @@ namespace KerkenezMail.Services
             // 6. Heal Email / System settings
             if (s.MaxEmailsPerAccount <= 0) s.MaxEmailsPerAccount = 15;
             if (s.TrayRefreshIntervalMinutes <= 0) s.TrayRefreshIntervalMinutes = 5;
+            if (s.MailDbRetentionDays < 0) s.MailDbRetentionDays = 30;
+            else if (s.MailDbRetentionDays > 3650) s.MailDbRetentionDays = 3650;
+            if (s.MailDbKeyRotationDays < 0) s.MailDbKeyRotationDays = 30;
+            else if (s.MailDbKeyRotationDays > 365) s.MailDbKeyRotationDays = 365;
+
+            if (s.MailDbFolderRules == null || s.MailDbFolderRules.Count == 0)
+            {
+                s.MailDbFolderRules = AppSettings.CreateDefaultFolderCacheRules(s.MailDbRetentionDays);
+            }
+            else
+            {
+                var normalizedRules = new Dictionary<string, MailFolderCacheRule>(StringComparer.OrdinalIgnoreCase);
+                foreach (MailFolderType folder in Enum.GetValues(typeof(MailFolderType)))
+                {
+                    string key = folder.ToString();
+                    MailFolderCacheRule? found = null;
+                    foreach (var kv in s.MailDbFolderRules)
+                    {
+                        if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) && kv.Value != null)
+                        {
+                            found = kv.Value;
+                            break;
+                        }
+                    }
+
+                    var def = AppSettings.CreateDefaultRuleForFolder(folder, s.MailDbRetentionDays);
+                    if (found == null)
+                    {
+                        normalizedRules[key] = def;
+                    }
+                    else
+                    {
+                        int days = found.RetentionDays;
+                        if (days < 0) days = def.RetentionDays;
+                        else if (days > 3650) days = 3650;
+                        normalizedRules[key] = new MailFolderCacheRule
+                        {
+                            Enabled = found.Enabled,
+                            RetentionDays = days
+                        };
+                    }
+                }
+                s.MailDbFolderRules = normalizedRules;
+            }
+            s.MailDbRetentionDays = s.GetFolderRetentionDays(MailFolderType.Inbox);
             if (string.IsNullOrWhiteSpace(s.SystemPrompt) || 
                 !s.SystemPrompt.Contains("Priority", StringComparison.OrdinalIgnoreCase) ||
                 (s.SystemPrompt.Contains("Action required", StringComparison.OrdinalIgnoreCase) && !s.SystemPrompt.Contains("Priority 2 (Normal - DEFAULT", StringComparison.OrdinalIgnoreCase)))
@@ -376,6 +423,24 @@ namespace KerkenezMail.Services
 
                 // Clean temporary folder
                 CleanTempFolder();
+
+                // Signal background daemon to exit cleanly so mailcache.db / dbkey.dat handles are released before removal
+                try
+                {
+                    if (System.Threading.EventWaitHandle.TryOpenExisting(NativeTrayDaemon.ExitEventName, out var exitEvt))
+                    {
+                        exitEvt.Set();
+                        exitEvt.Dispose();
+                        System.Threading.Thread.Sleep(500);
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    MailDatabaseService.ReleaseNativePools();
+                }
+                catch { }
 
                 if (Directory.Exists(AppDataFolder))
                 {

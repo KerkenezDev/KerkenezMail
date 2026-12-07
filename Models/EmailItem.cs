@@ -13,7 +13,9 @@ namespace KerkenezMail.Models
     public class EmailItem
     {
         public string Id { get; set; } = Guid.NewGuid().ToString();
+        public string AccountId { get; set; } = string.Empty;
         public uint UniqueId { get; set; }
+        public uint UidValidity { get; set; }
         public string AccountName { get; set; } = string.Empty;
         public string AccountEmail { get; set; } = string.Empty;
         public string Subject { get; set; } = string.Empty;
@@ -57,10 +59,24 @@ namespace KerkenezMail.Models
         public List<EmailAttachmentInfo> Attachments { get; set; } = new List<EmailAttachmentInfo>();
         public bool HasAttachments => Attachments != null && Attachments.Count > 0;
 
+        public bool IsBodyLoaded { get; set; } = true;
+        public long? DbRowId { get; set; }
+
         public string DateString => Date.LocalDateTime.ToString("dd/MM/yyyy HH:mm");
         public string ShortDateString => Date.LocalDateTime.ToString("dd/MM HH:mm");
 
         public EmailItem Clone() => (EmailItem)this.MemberwiseClone();
+
+        public void UnloadBody()
+        {
+            RawBody = string.Empty;
+            HtmlBody = null;
+            CleanBody = string.Empty;
+            DisplayBody = string.Empty;
+            DisplayRtf = null;
+            ExtractedLinks = new List<EmailLink>();
+            IsBodyLoaded = false;
+        }
     }
 
     public class EmailLink

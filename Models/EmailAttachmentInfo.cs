@@ -10,6 +10,7 @@ namespace KerkenezMail.Models
         public string MimeType { get; set; } = "application/octet-stream";
         public string? ContentId { get; set; }
         public int PartIndex { get; set; }
+        public string? PartSpecifier { get; set; }
 
         public string FormattedSize
         {

@@ -20,7 +20,14 @@ namespace KerkenezMail.UI.Tabs
         private readonly ImapService _imapService;
         private readonly LlamaServerManager _llamaManager;
         private readonly LlmSummarizerService _llmService;
+        private readonly MailDatabaseService? _mailDb;
         private readonly IProgress<string> _logger;
+
+        private const int MaxLoadedBodiesInMemory = 20;
+        private readonly LinkedList<EmailItem> _loadedBodyLru = new LinkedList<EmailItem>();
+        private readonly object _lruLock = new object();
+        private readonly HashSet<string> _openAskMoreKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private volatile string? _currentPreviewKey;
 
         private CancellationTokenSource? _cts;
         private volatile bool _isBatchSyncing = false;
@@ -117,12 +124,14 @@ namespace KerkenezMail.UI.Tabs
             ImapService imapService,
             LlamaServerManager llamaManager,
             LlmSummarizerService llmService,
-            IProgress<string> logger)
+            IProgress<string> logger,
+            MailDatabaseService? mailDb = null)
         {
             _configService = configService;
             _imapService = imapService;
             _llamaManager = llamaManager;
             _llmService = llmService;
+            _mailDb = mailDb;
             _logger = logger;
 
             InitializeComponent();
@@ -419,6 +428,7 @@ namespace KerkenezMail.UI.Tabs
                 var currentEmail = GetCurrentPreviewEmail();
                 if (currentEmail != null)
                 {
+                    EnsureEmailBodyLoaded(currentEmail);
                     ReplyRequested?.Invoke(this, currentEmail);
                 }
             };
@@ -890,6 +900,282 @@ namespace KerkenezMail.UI.Tabs
             }
         }
 
+        private string ResolveAccountId(EmailItem email)
+        {
+            if (!string.IsNullOrWhiteSpace(email.AccountId)) return email.AccountId;
+            var acc = _configService.GetAccounts().FirstOrDefault(a =>
+                (!string.IsNullOrWhiteSpace(email.AccountEmail) && string.Equals(a.Email, email.AccountEmail, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(email.AccountName) && string.Equals(a.Name, email.AccountName, StringComparison.OrdinalIgnoreCase)));
+            if (acc != null)
+            {
+                email.AccountId = acc.Id;
+            }
+            return email.AccountId;
+        }
+
+        private static string FormatRetentionLabel(int retentionDays) =>
+            retentionDays <= 0 ? "Forever" : $"{retentionDays}d";
+
+        private static string TruncateForLog(string? text, int maxLen = 50)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return "(No Subject)";
+            string clean = text.Replace("\r", " ").Replace("\n", " ").Trim();
+            return clean.Length <= maxLen ? clean : clean.Substring(0, maxLen) + "...";
+        }
+
+        private void EnsureEmailBodyLoaded(EmailItem? email)
+        {
+            if (email == null) return;
+
+            if (!email.IsBodyLoaded && _mailDb != null && _configService.Settings.EnableMailDatabase)
+            {
+                ResolveAccountId(email);
+                try
+                {
+                    bool loaded = _mailDb.LoadEmailBody(email);
+                    if (loaded)
+                    {
+                        _logger.Report($"[✓] [DB] Pulled encrypted body for \"{TruncateForLog(email.Subject)}\" ({email.Folder.GetDisplayName()}, UID {email.UniqueId}).");
+                    }
+                    else
+                    {
+                        _logger.Report($"[-] [DB] Body not cached locally for \"{TruncateForLog(email.Subject)}\" ({email.Folder.GetDisplayName()}, UID {email.UniqueId}).");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.Report($"[!] [DB] Failed to decrypt body for \"{TruncateForLog(email.Subject)}\": {ex.Message}");
+                }
+            }
+
+            if (!email.IsBodyLoaded) return;
+
+            lock (_lruLock)
+            {
+                var existing = _loadedBodyLru.Find(email);
+                if (existing != null)
+                {
+                    _loadedBodyLru.Remove(existing);
+                }
+                _loadedBodyLru.AddFirst(email);
+
+                while (_loadedBodyLru.Count > MaxLoadedBodiesInMemory)
+                {
+                    var node = _loadedBodyLru.Last;
+                    bool evictedOne = false;
+                    while (node != null)
+                    {
+                        var candidate = node.Value;
+                        var prev = node.Previous;
+                        string candidateKey = AskMoreSession.BuildKey(candidate);
+                        if (!string.Equals(candidateKey, _currentPreviewKey, StringComparison.OrdinalIgnoreCase) &&
+                            !_openAskMoreKeys.Contains(candidateKey))
+                        {
+                            _loadedBodyLru.Remove(node);
+                            candidate.UnloadBody();
+                            evictedOne = true;
+                            break;
+                        }
+                        node = prev;
+                    }
+                    if (!evictedOne) break;
+                }
+            }
+        }
+
+        private List<EmailItem> LoadFolderFromDatabase(MailFolderType folder)
+        {
+            var settings = _configService.Settings;
+            if (_mailDb == null || !settings.IsFolderDatabaseEnabled(folder))
+            {
+                return new List<EmailItem>();
+            }
+
+            var accounts = _configService.GetAccounts().Where(a => a.IsEnabled).ToList();
+            bool onlyUnread = folder == MailFolderType.Inbox && settings.OnlyUnread;
+            int folderRetentionDays = settings.GetFolderRetentionDays(folder);
+            try
+            {
+                return _mailDb.LoadFolderHeaders(folder, accounts, folderRetentionDays, onlyUnread);
+            }
+            catch (Exception ex)
+            {
+                _logger.Report($"[!] [DB] Failed to pull [{folder.GetDisplayName()}] from encrypted database: {ex.Message}");
+                return new List<EmailItem>();
+            }
+        }
+
+        public async Task InitializeFromDatabaseAndSyncAsync()
+        {
+            var settings = _configService.Settings;
+            string inboxName = MailFolderType.Inbox.GetDisplayName();
+            if (_mailDb == null || !settings.EnableMailDatabase)
+            {
+                _logger.Report($"[-] [DB] Local encrypted database is disabled. Loading [{inboxName}] live from IMAP.");
+            }
+            else if (!settings.IsFolderDatabaseEnabled(MailFolderType.Inbox))
+            {
+                _logger.Report($"[-] [DB] Caching is disabled for [{inboxName}]. Loading live from IMAP (will not be stored).");
+            }
+            else
+            {
+                string retLabel = FormatRetentionLabel(settings.GetFolderRetentionDays(MailFolderType.Inbox));
+                var cached = await Task.Run(() => LoadFolderFromDatabase(MailFolderType.Inbox));
+                if (this.IsDisposed) return;
+
+                if (cached.Count > 0)
+                {
+                    lock (_folderStorage)
+                    {
+                        _folderStorage[MailFolderType.Inbox].Clear();
+                        _folderStorage[MailFolderType.Inbox].AddRange(cached);
+                    }
+
+                    if (_currentFolder == MailFolderType.Inbox)
+                    {
+                        _emails.Clear();
+                        _emails.AddRange(cached);
+                        PopulateListView();
+                    }
+                    _logger.Report($"[✓] [DB] Pulled {cached.Count} cached [{inboxName}] email(s) from encrypted database (retention: {retLabel}).");
+                }
+                else
+                {
+                    _logger.Report($"[*] [DB] [{inboxName}] cache is empty (0 stored, retention: {retLabel}). Syncing from IMAP...");
+                }
+            }
+
+            await FetchAndAutoSummarizeAsync(MailFolderType.Inbox, skipInitialDbLoad: true);
+        }
+
+        public void InvalidateFolderSync(MailFolderType folder)
+        {
+            _folderFetchedOnce[folder] = false;
+        }
+
+        public async void ReloadCurrentFolderFromDatabase()
+        {
+            if (this.IsDisposed) return;
+            foreach (MailFolderType f in Enum.GetValues(typeof(MailFolderType)))
+            {
+                lock (_folderStorage)
+                {
+                    _folderStorage[f].Clear();
+                }
+                _folderFetchedOnce[f] = false;
+            }
+            lock (_lruLock)
+            {
+                _loadedBodyLru.Clear();
+            }
+
+            await SwitchToFolderAsync(_currentFolder, forceRefresh: false);
+        }
+
+        public void ReloadAfterDatabaseChange()
+        {
+            if (this.IsDisposed) return;
+            foreach (MailFolderType f in Enum.GetValues(typeof(MailFolderType)))
+            {
+                lock (_folderStorage)
+                {
+                    _folderStorage[f].Clear();
+                }
+                _folderFetchedOnce[f] = false;
+            }
+            lock (_lruLock)
+            {
+                _loadedBodyLru.Clear();
+            }
+
+            if (_configService.Settings.IsFolderDatabaseEnabled(_currentFolder) && _mailDb != null)
+            {
+                var cached = LoadFolderFromDatabase(_currentFolder);
+                lock (_folderStorage)
+                {
+                    _folderStorage[_currentFolder].AddRange(cached);
+                }
+                _emails.Clear();
+                _emails.AddRange(cached);
+                PopulateListView();
+                if (_emails.Count == 0) ResetEmailPreview();
+            }
+            else
+            {
+                _emails.Clear();
+                PopulateListView();
+                ResetEmailPreview();
+            }
+        }
+
+        public async Task MergeNewEmailsFromDatabaseAsync(MailFolderType folder)
+        {
+            if (this.IsDisposed || _mailDb == null || !_configService.Settings.IsFolderDatabaseEnabled(folder)) return;
+
+            var dbEmails = await Task.Run(() => LoadFolderFromDatabase(folder));
+            if (this.IsDisposed) return;
+
+            var newlyAdded = new List<EmailItem>();
+            lock (_folderStorage)
+            {
+                var list = _folderStorage[folder];
+                foreach (var dbEm in dbEmails)
+                {
+                    var existing = list.FirstOrDefault(e =>
+                        e.UniqueId == dbEm.UniqueId &&
+                        string.Equals(ResolveAccountId(e), dbEm.AccountId, StringComparison.OrdinalIgnoreCase));
+
+                    if (existing != null)
+                    {
+                        existing.IsRead = dbEm.IsRead;
+                        if (existing.Status != SummaryState.Completed && dbEm.Status == SummaryState.Completed && !string.IsNullOrWhiteSpace(dbEm.Summary))
+                        {
+                            existing.Summary = dbEm.Summary;
+                            existing.Priority = dbEm.Priority;
+                            existing.Status = dbEm.Status;
+                        }
+                    }
+                    else
+                    {
+                        list.Add(dbEm);
+                        newlyAdded.Add(dbEm);
+                    }
+                }
+                list.Sort((a, b) => b.Date.CompareTo(a.Date));
+            }
+
+            if (newlyAdded.Count > 0)
+            {
+                _logger.Report($"[✓] [DB] Merged {newlyAdded.Count} new [{folder.GetDisplayName()}] email(s) from encrypted database.");
+            }
+
+            if (_currentFolder == folder)
+            {
+                if (newlyAdded.Count > 0)
+                {
+                    foreach (var em in newlyAdded)
+                    {
+                        bool existsInUi = _emails.Any(e =>
+                            e.UniqueId == em.UniqueId &&
+                            string.Equals(ResolveAccountId(e), em.AccountId, StringComparison.OrdinalIgnoreCase));
+                        if (!existsInUi)
+                        {
+                            _emails.Add(em);
+                        }
+                    }
+                    _emails.Sort((a, b) => b.Date.CompareTo(a.Date));
+                    PopulateListView();
+                }
+                else
+                {
+                    foreach (var em in _emails)
+                    {
+                        UpdateListViewItemForEmail(em);
+                    }
+                }
+            }
+        }
+
         public async Task SwitchToFolderAsync(MailFolderType folder, bool forceRefresh = false)
         {
             if (_currentFolder == folder && !forceRefresh && _emails.Count > 0)
@@ -932,7 +1218,46 @@ namespace KerkenezMail.UI.Tabs
                 _btnArchive.Enabled = true;
             }
 
-            // 3. Load exclusively from this folder's dedicated storage
+            // 3. Load from folder storage or encrypted database if storage is empty
+            bool storageEmpty;
+            lock (_folderStorage)
+            {
+                storageEmpty = _folderStorage[folder].Count == 0;
+            }
+
+            bool attemptedDbLoad = false;
+            var switchSettings = _configService.Settings;
+            string switchFolderName = folder.GetDisplayName();
+            if (storageEmpty && !forceRefresh && _mailDb != null && switchSettings.EnableMailDatabase)
+            {
+                attemptedDbLoad = true;
+                if (!switchSettings.IsFolderDatabaseEnabled(folder))
+                {
+                    _logger.Report($"[-] [DB] Caching is disabled for [{switchFolderName}]. Fetching live from IMAP (will not be stored).");
+                }
+                else
+                {
+                    string retLabel = FormatRetentionLabel(switchSettings.GetFolderRetentionDays(folder));
+                    var cached = await Task.Run(() => LoadFolderFromDatabase(folder));
+                    if (this.IsDisposed || _currentFolder != folder) return;
+                    if (cached.Count > 0)
+                    {
+                        lock (_folderStorage)
+                        {
+                            if (_folderStorage[folder].Count == 0)
+                            {
+                                _folderStorage[folder].AddRange(cached);
+                            }
+                        }
+                        _logger.Report($"[✓] [DB] Pulled {cached.Count} cached [{switchFolderName}] email(s) from encrypted database (retention: {retLabel}).");
+                    }
+                    else
+                    {
+                        _logger.Report($"[*] [DB] [{switchFolderName}] cache is empty (0 stored, retention: {retLabel}).");
+                    }
+                }
+            }
+
             lock (_folderStorage)
             {
                 _emails.Clear();
@@ -979,7 +1304,7 @@ namespace KerkenezMail.UI.Tabs
             // 4. If this folder was never fetched from IMAP yet or forceRefresh is true, fetch it now!
             if (!_folderFetchedOnce[folder] || forceRefresh)
             {
-                await FetchAndAutoSummarizeAsync(folder);
+                await FetchAndAutoSummarizeAsync(folder, skipInitialDbLoad: attemptedDbLoad);
             }
         }
 
@@ -1001,7 +1326,7 @@ namespace KerkenezMail.UI.Tabs
             return "Could not start llama-server. Please check Live Logs for details.";
         }
 
-        public async Task FetchAndAutoSummarizeAsync(MailFolderType? targetFolder = null)
+        public async Task FetchAndAutoSummarizeAsync(MailFolderType? targetFolder = null, bool skipInitialDbLoad = false)
         {
             var folderToFetch = targetFolder ?? _currentFolder;
 
@@ -1019,22 +1344,69 @@ namespace KerkenezMail.UI.Tabs
             _btnRefresh.Enabled = false;
             _progressBar.Visible = true;
 
-            // Reset this folder's dedicated storage for a clean fresh fetch
-            lock (_folderStorage)
-            {
-                _folderStorage[folderToFetch].Clear();
-            }
-
-            ClearAskMoreSessionsForFolder(folderToFetch);
-
-            if (_currentFolder == folderToFetch)
-            {
-                _emails.Clear();
-                PopulateListView();
-                ResetEmailPreview();
-            }
-
             var settings = _configService.Settings;
+            string folderName = folderToFetch.GetDisplayName();
+            bool useDbCache = _mailDb != null && settings.IsFolderDatabaseEnabled(folderToFetch);
+
+            if (!useDbCache)
+            {
+                if (_mailDb != null && settings.EnableMailDatabase && !skipInitialDbLoad)
+                {
+                    _logger.Report($"[-] [DB] Caching is disabled for [{folderName}]; fetching live from IMAP (not stored).");
+                }
+
+                // Non-DB mode: clear folder storage for a clean fresh fetch
+                lock (_folderStorage)
+                {
+                    _folderStorage[folderToFetch].Clear();
+                }
+
+                ClearAskMoreSessionsForFolder(folderToFetch);
+
+                if (_currentFolder == folderToFetch)
+                {
+                    _emails.Clear();
+                    PopulateListView();
+                    ResetEmailPreview();
+                }
+            }
+            else if (!skipInitialDbLoad)
+            {
+                bool storageEmpty;
+                lock (_folderStorage)
+                {
+                    storageEmpty = _folderStorage[folderToFetch].Count == 0;
+                }
+
+                if (storageEmpty)
+                {
+                    string retLabel = FormatRetentionLabel(settings.GetFolderRetentionDays(folderToFetch));
+                    var cached = await Task.Run(() => LoadFolderFromDatabase(folderToFetch));
+                    if (ct.IsCancellationRequested || this.IsDisposed) return;
+                    if (cached.Count > 0)
+                    {
+                        lock (_folderStorage)
+                        {
+                            if (_folderStorage[folderToFetch].Count == 0)
+                            {
+                                _folderStorage[folderToFetch].AddRange(cached);
+                            }
+                        }
+                        if (_currentFolder == folderToFetch)
+                        {
+                            _emails.Clear();
+                            _emails.AddRange(cached);
+                            PopulateListView();
+                        }
+                        _logger.Report($"[✓] [DB] Pulled {cached.Count} cached [{folderName}] email(s) from encrypted database (retention: {retLabel}).");
+                    }
+                    else
+                    {
+                        _logger.Report($"[*] [DB] [{folderName}] cache is empty (0 stored, retention: {retLabel}).");
+                    }
+                }
+            }
+
             var accounts = _configService.GetAccounts();
             if (accounts.Count == 0)
             {
@@ -1048,7 +1420,6 @@ namespace KerkenezMail.UI.Tabs
             }
 
             string backendName = settings.GetBackendDisplayName();
-            string folderName = folderToFetch.GetDisplayName();
 
             if (_currentFolder == folderToFetch)
             {
@@ -1082,79 +1453,249 @@ namespace KerkenezMail.UI.Tabs
                     }
                 }
 
-                // 2. Concurrently fetch all IMAP accounts in parallel tasks, streaming emails to UI as they arrive!
+                // 2. Concurrently fetch/sync all IMAP accounts in parallel tasks, streaming emails to UI as they arrive!
                 var activeSummaryTasks = new System.Collections.Concurrent.ConcurrentBag<Task>();
+                var queuedSummaryKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                var fetchTask = _imapService.FetchAllAccountsParallelAsync(
-                    accounts,
-                    settings,
-                    _logger,
-                    onEmailFetched: emailItem =>
+                void QueueSummaryIfNeeded(EmailItem emailItem)
+                {
+                    if (settings.IsAiDisabled || emailItem.IsRead || folderToFetch != MailFolderType.Inbox) return;
+                    if (emailItem.Status == SummaryState.Completed && !string.IsNullOrWhiteSpace(emailItem.Summary)) return;
+
+                    string sumKey = $"{ResolveAccountId(emailItem)}:{emailItem.UniqueId}";
+                    lock (queuedSummaryKeys)
                     {
-                        if (ct.IsCancellationRequested) return;
+                        if (!queuedSummaryKeys.Add(sumKey)) return;
+                    }
 
-                        // Ensure folder tag is accurate
-                        emailItem.Folder = folderToFetch;
+                    if (isLlama && !hasValidLlamaModel)
+                    {
+                        emailItem.Status = SummaryState.Failed;
+                        emailItem.Summary = GetLlamaFailureExplanation(settings);
+                    }
+                    else
+                    {
+                        activeSummaryTasks.Add(SummarizeUnreadEmailInBackgroundAsync(emailItem, settings, serverTask, ct));
+                    }
+                }
 
-                        // Store in this folder's dedicated storage
-                        lock (_folderStorage)
+                // Queue any cached unread Inbox emails that still lack a completed summary
+                if (useDbCache && folderToFetch == MailFolderType.Inbox)
+                {
+                    List<EmailItem> cachedPending;
+                    lock (_folderStorage)
+                    {
+                        cachedPending = _folderStorage[folderToFetch].ToList();
+                    }
+                    foreach (var cachedItem in cachedPending)
+                    {
+                        QueueSummaryIfNeeded(cachedItem);
+                    }
+                }
+
+                Task fetchTask = useDbCache
+                    ? _imapService.SyncAllAccountsParallelAsync(
+                        accounts,
+                        settings,
+                        _mailDb,
+                        _logger,
+                        onEmailSynced: emailItem =>
                         {
-                            var targetStorage = _folderStorage[folderToFetch];
-                            bool exists = emailItem.UniqueId > 0
-                                ? targetStorage.Any(e => e.UniqueId == emailItem.UniqueId && string.Equals(e.AccountName, emailItem.AccountName, StringComparison.OrdinalIgnoreCase))
-                                : targetStorage.Contains(emailItem);
+                            if (ct.IsCancellationRequested) return;
+                            emailItem.Folder = folderToFetch;
 
-                            if (!exists)
+                            lock (_folderStorage)
                             {
-                                targetStorage.Add(emailItem);
-                            }
-                        }
+                                var targetStorage = _folderStorage[folderToFetch];
+                                bool exists = emailItem.UniqueId > 0
+                                    ? targetStorage.Any(e => e.UniqueId == emailItem.UniqueId && string.Equals(ResolveAccountId(e), ResolveAccountId(emailItem), StringComparison.OrdinalIgnoreCase))
+                                    : targetStorage.Contains(emailItem);
 
-                        // STRICT FOLDER ISOLATION: Only update active UI if user is STILL viewing THIS folder!
-                        if (_currentFolder == folderToFetch)
-                        {
-                            if (this.IsDisposed || !this.IsHandleCreated) return;
-
-                            try
-                            {
-                                this.BeginInvoke(new Action(() =>
+                                if (!exists)
                                 {
-                                    if (this.IsDisposed || !this.IsHandleCreated || _currentFolder != folderToFetch) return;
+                                    targetStorage.Add(emailItem);
+                                    targetStorage.Sort((a, b) => b.Date.CompareTo(a.Date));
+                                }
+                            }
 
-                                    bool alreadyInList = emailItem.UniqueId > 0
-                                        ? _emails.Any(e => e.UniqueId == emailItem.UniqueId && string.Equals(e.AccountName, emailItem.AccountName, StringComparison.OrdinalIgnoreCase))
-                                        : _emails.Contains(emailItem);
-
-                                    if (!alreadyInList)
+                            if (_currentFolder == folderToFetch)
+                            {
+                                if (this.IsDisposed || !this.IsHandleCreated) return;
+                                try
+                                {
+                                    this.BeginInvoke(new Action(() =>
                                     {
-                                        _emails.Add(emailItem);
-                                        AddEmailItemToListView(emailItem);
+                                        if (this.IsDisposed || !this.IsHandleCreated || _currentFolder != folderToFetch) return;
+                                        bool alreadyInList = emailItem.UniqueId > 0
+                                            ? _emails.Any(e => e.UniqueId == emailItem.UniqueId && string.Equals(ResolveAccountId(e), ResolveAccountId(emailItem), StringComparison.OrdinalIgnoreCase))
+                                            : _emails.Contains(emailItem);
 
-                                        if (_lvEmails.SelectedItems.Count == 0 && _lvEmails.Items.Count > 0)
+                                        if (!alreadyInList)
                                         {
-                                            _lvEmails.Items[0].Selected = true;
+                                            _emails.Add(emailItem);
+                                            _emails.Sort((a, b) => b.Date.CompareTo(a.Date));
+                                            PopulateListView();
                                         }
-                                    }
-                                }));
-                            }
-                            catch { }
+                                    }));
+                                }
+                                catch { }
 
-                            if (!settings.IsAiDisabled && !emailItem.IsRead && folderToFetch == MailFolderType.Inbox)
+                                QueueSummaryIfNeeded(emailItem);
+                            }
+                        },
+                        onFolderUidValidityReset: (accountId, folder) =>
+                        {
+                            lock (_folderStorage)
                             {
-                                if (isLlama && !hasValidLlamaModel)
+                                _folderStorage[folder].RemoveAll(e => string.Equals(ResolveAccountId(e), accountId, StringComparison.OrdinalIgnoreCase));
+                            }
+                            if (_currentFolder == folder && !this.IsDisposed && this.IsHandleCreated)
+                            {
+                                try
                                 {
-                                    emailItem.Status = SummaryState.Failed;
-                                    emailItem.Summary = GetLlamaFailureExplanation(settings);
+                                    this.BeginInvoke(new Action(() =>
+                                    {
+                                        if (this.IsDisposed || !this.IsHandleCreated || _currentFolder != folder) return;
+                                        _emails.RemoveAll(e => string.Equals(ResolveAccountId(e), accountId, StringComparison.OrdinalIgnoreCase));
+                                        PopulateListView();
+                                    }));
                                 }
-                                else
+                                catch { }
+                            }
+                        },
+                        onServerUidsSynced: (accountId, folder, serverUids) =>
+                        {
+                            List<EmailItem> removed;
+                            lock (_folderStorage)
+                            {
+                                var list = _folderStorage[folder];
+                                removed = list.Where(e =>
+                                    string.Equals(ResolveAccountId(e), accountId, StringComparison.OrdinalIgnoreCase) &&
+                                    e.UniqueId > 0 &&
+                                    !serverUids.Contains(e.UniqueId)).ToList();
+
+                                if (removed.Count > 0)
                                 {
-                                    activeSummaryTasks.Add(SummarizeUnreadEmailInBackgroundAsync(emailItem, settings, serverTask, ct));
+                                    var removeSet = removed.ToHashSet();
+                                    list.RemoveAll(e => removeSet.Contains(e));
                                 }
                             }
-                        }
-                    },
-                    ct: ct,
-                    folderType: folderToFetch);
+
+                            if (removed.Count > 0 && !this.IsDisposed && this.IsHandleCreated)
+                            {
+                                try
+                                {
+                                    this.BeginInvoke(new Action(() =>
+                                    {
+                                        if (this.IsDisposed || !this.IsHandleCreated) return;
+                                        var removeSet = removed.ToHashSet();
+                                        foreach (var rem in removed)
+                                        {
+                                            CloseAskMoreSessionForEmail(rem);
+                                        }
+                                        if (_currentFolder == folder)
+                                        {
+                                            _emails.RemoveAll(e => removeSet.Contains(e));
+                                            PopulateListView();
+                                        }
+                                    }));
+                                }
+                                catch { }
+                            }
+                        },
+                        onEmailReadFlagUpdated: (accountId, folder, uid, isRead) =>
+                        {
+                            EmailItem? target = null;
+                            lock (_folderStorage)
+                            {
+                                target = _folderStorage[folder].FirstOrDefault(e =>
+                                    string.Equals(ResolveAccountId(e), accountId, StringComparison.OrdinalIgnoreCase) &&
+                                    e.UniqueId == uid);
+                                if (target != null)
+                                {
+                                    target.IsRead = isRead;
+                                }
+                            }
+
+                            if (target != null && _currentFolder == folder && !this.IsDisposed && this.IsHandleCreated)
+                            {
+                                try
+                                {
+                                    this.BeginInvoke(new Action(() =>
+                                    {
+                                        if (this.IsDisposed || !this.IsHandleCreated || _currentFolder != folder) return;
+                                        UpdateListViewItemForEmail(target);
+                                        UpdateHeaderTitle(_emails.Count, _emails.Count(e => !e.IsRead));
+                                        if (GetCurrentPreviewEmail() == target)
+                                        {
+                                            DisplayEmail(target);
+                                        }
+                                    }));
+                                }
+                                catch { }
+                            }
+                        },
+                        ct: ct,
+                        folderType: folderToFetch)
+                    : _imapService.FetchAllAccountsParallelAsync(
+                        accounts,
+                        settings,
+                        _logger,
+                        onEmailFetched: emailItem =>
+                        {
+                            if (ct.IsCancellationRequested) return;
+
+                            // Ensure folder tag is accurate
+                            emailItem.Folder = folderToFetch;
+
+                            // Store in this folder's dedicated storage
+                            lock (_folderStorage)
+                            {
+                                var targetStorage = _folderStorage[folderToFetch];
+                                bool exists = emailItem.UniqueId > 0
+                                    ? targetStorage.Any(e => e.UniqueId == emailItem.UniqueId && string.Equals(e.AccountName, emailItem.AccountName, StringComparison.OrdinalIgnoreCase))
+                                    : targetStorage.Contains(emailItem);
+
+                                if (!exists)
+                                {
+                                    targetStorage.Add(emailItem);
+                                }
+                            }
+
+                            // STRICT FOLDER ISOLATION: Only update active UI if user is STILL viewing THIS folder!
+                            if (_currentFolder == folderToFetch)
+                            {
+                                if (this.IsDisposed || !this.IsHandleCreated) return;
+
+                                try
+                                {
+                                    this.BeginInvoke(new Action(() =>
+                                    {
+                                        if (this.IsDisposed || !this.IsHandleCreated || _currentFolder != folderToFetch) return;
+
+                                        bool alreadyInList = emailItem.UniqueId > 0
+                                            ? _emails.Any(e => e.UniqueId == emailItem.UniqueId && string.Equals(e.AccountName, emailItem.AccountName, StringComparison.OrdinalIgnoreCase))
+                                            : _emails.Contains(emailItem);
+
+                                        if (!alreadyInList)
+                                        {
+                                            _emails.Add(emailItem);
+                                            AddEmailItemToListView(emailItem);
+
+                                            if (_lvEmails.SelectedItems.Count == 0 && _lvEmails.Items.Count > 0)
+                                            {
+                                                _lvEmails.Items[0].Selected = true;
+                                            }
+                                        }
+                                    }));
+                                }
+                                catch { }
+
+                                QueueSummaryIfNeeded(emailItem);
+                            }
+                        },
+                        ct: ct,
+                        folderType: folderToFetch);
 
                 await fetchTask;
 
@@ -1302,6 +1843,8 @@ namespace KerkenezMail.UI.Tabs
                         }));
                     }
 
+                    EnsureEmailBodyLoaded(email);
+
                     string summary = await _llmService.SummarizeEmailAsync(email, settings, ct);
                     email.Summary = summary;
                     email.Status = summary.StartsWith("llama-server", StringComparison.OrdinalIgnoreCase) || 
@@ -1310,6 +1853,20 @@ namespace KerkenezMail.UI.Tabs
                                    summary.StartsWith("Model file", StringComparison.OrdinalIgnoreCase)
                         ? SummaryState.Failed
                         : SummaryState.Completed;
+
+                    if (email.Status == SummaryState.Completed && _mailDb != null && settings.IsFolderDatabaseEnabled(email.Folder))
+                    {
+                        try
+                        {
+                            ResolveAccountId(email);
+                            _mailDb.UpdateEmailSummary(email);
+                            _logger.Report($"[✓] [DB] Stored AI summary for \"{TruncateForLog(email.Subject)}\" ({email.Folder.GetDisplayName()}, Priority {email.Priority ?? 2}).");
+                        }
+                        catch (Exception dbEx)
+                        {
+                            _logger.Report($"[!] [DB] Failed to store AI summary for \"{TruncateForLog(email.Subject)}\": {dbEx.Message}");
+                        }
+                    }
 
                     if (email.Status == SummaryState.Completed)
                     {
@@ -1539,6 +2096,7 @@ namespace KerkenezMail.UI.Tabs
 
         private void ResetEmailPreview()
         {
+            _currentPreviewKey = null;
             _selectedEmailsOrder.Clear();
             _txtSummary.Clear();
             _rtbEmailBody.Clear();
@@ -1748,6 +2306,7 @@ namespace KerkenezMail.UI.Tabs
                     }
                 }
 
+                EnsureEmailBodyLoaded(email);
                 string summary = await _llmService.SummarizeEmailAsync(email, settings);
                 email.Summary = summary;
                 email.Status = summary.StartsWith("llama-server", StringComparison.OrdinalIgnoreCase) || 
@@ -1756,6 +2315,20 @@ namespace KerkenezMail.UI.Tabs
                                summary.StartsWith("Model file", StringComparison.OrdinalIgnoreCase)
                     ? SummaryState.Failed
                     : SummaryState.Completed;
+
+                if (email.Status == SummaryState.Completed && _mailDb != null && settings.IsFolderDatabaseEnabled(email.Folder))
+                {
+                    try
+                    {
+                        ResolveAccountId(email);
+                        _mailDb.UpdateEmailSummary(email);
+                        _logger.Report($"[✓] [DB] Stored AI summary for \"{TruncateForLog(email.Subject)}\" ({email.Folder.GetDisplayName()}, Priority {email.Priority ?? 2}).");
+                    }
+                    catch (Exception dbEx)
+                    {
+                        _logger.Report($"[!] [DB] Failed to store AI summary for \"{TruncateForLog(email.Subject)}\": {dbEx.Message}");
+                    }
+                }
 
                 UpdateListViewItemForEmail(email);
 
@@ -1828,6 +2401,8 @@ namespace KerkenezMail.UI.Tabs
 
         private void DisplayEmail(EmailItem email)
         {
+            _currentPreviewKey = AskMoreSession.BuildKey(email);
+            EnsureEmailBodyLoaded(email);
             UpdateSummaryPaneVisibility(email);
 
             string readTag = email.IsRead ? $"[{Lang.T(StringKeys.InboxTagRead)}]" : $"[{Lang.T(StringKeys.InboxTagUnread)}]";
@@ -2106,24 +2681,29 @@ namespace KerkenezMail.UI.Tabs
             var selected = GetSelectedEmailItems();
             if (selected.Count == 0) return;
 
+            bool destUsesDb = _mailDb != null && _configService.Settings.IsFolderDatabaseEnabled(MailFolderType.Archive);
+
             foreach (var email in selected)
             {
                 email.IsArchived = true;
                 UpdateListViewItemForEmail(email);
 
-                lock (_folderStorage)
+                if (!destUsesDb)
                 {
-                    if (_folderStorage.TryGetValue(MailFolderType.Archive, out var archList))
+                    lock (_folderStorage)
                     {
-                        bool exists = email.UniqueId > 0
-                            ? archList.Any(e => e.UniqueId == email.UniqueId && string.Equals(e.AccountName, email.AccountName, StringComparison.OrdinalIgnoreCase))
-                            : archList.Contains(email);
-
-                        if (!exists)
+                        if (_folderStorage.TryGetValue(MailFolderType.Archive, out var archList))
                         {
-                            var archCopy = email.Clone();
-                            archCopy.Folder = MailFolderType.Archive;
-                            archList.Add(archCopy);
+                            bool exists = email.UniqueId > 0
+                                ? archList.Any(e => e.UniqueId == email.UniqueId && string.Equals(e.AccountName, email.AccountName, StringComparison.OrdinalIgnoreCase))
+                                : archList.Contains(email);
+
+                            if (!exists)
+                            {
+                                var archCopy = email.Clone();
+                                archCopy.Folder = MailFolderType.Archive;
+                                archList.Add(archCopy);
+                            }
                         }
                     }
                 }
@@ -2133,6 +2713,18 @@ namespace KerkenezMail.UI.Tabs
             if (previewEmail != null)
             {
                 DisplayEmail(previewEmail);
+            }
+
+            if (_mailDb != null && _configService.Settings.IsFolderDatabaseEnabled(_currentFolder))
+            {
+                foreach (var grp in selected.GroupBy(ResolveAccountId))
+                {
+                    if (!string.IsNullOrWhiteSpace(grp.Key))
+                    {
+                        _mailDb.MarkEmailsArchived(grp.Key, _currentFolder, grp.Select(em => em.UniqueId));
+                    }
+                }
+                _logger.Report($"[*] [DB] Marked {selected.Count} [{_currentFolder.GetDisplayName()}] email(s) as archived in cache.");
             }
 
             var sourceFolder = _currentFolder;
@@ -2152,6 +2744,8 @@ namespace KerkenezMail.UI.Tabs
             var selected = GetSelectedEmailItems();
             if (selected.Count == 0) return;
 
+            bool destUsesDb = _mailDb != null && _configService.Settings.IsFolderDatabaseEnabled(MailFolderType.Trash);
+
             ResetInboxToolTip();
             _lvEmails.BeginUpdate();
             foreach (var email in selected)
@@ -2162,7 +2756,7 @@ namespace KerkenezMail.UI.Tabs
                 lock (_folderStorage)
                 {
                     _folderStorage[_currentFolder].Remove(email);
-                    if (_currentFolder != MailFolderType.Trash && _folderStorage.TryGetValue(MailFolderType.Trash, out var trashList))
+                    if (!destUsesDb && _currentFolder != MailFolderType.Trash && _folderStorage.TryGetValue(MailFolderType.Trash, out var trashList))
                     {
                         bool exists = email.UniqueId > 0
                             ? trashList.Any(e => e.UniqueId == email.UniqueId && string.Equals(e.AccountName, email.AccountName, StringComparison.OrdinalIgnoreCase))
@@ -2217,6 +2811,22 @@ namespace KerkenezMail.UI.Tabs
             }
 
             var sourceFolder = _currentFolder;
+            if (_mailDb != null && _configService.Settings.IsFolderDatabaseEnabled(sourceFolder))
+            {
+                foreach (var grp in selected.GroupBy(ResolveAccountId))
+                {
+                    if (!string.IsNullOrWhiteSpace(grp.Key))
+                    {
+                        _mailDb.DeleteEmails(grp.Key, sourceFolder, grp.Select(em => em.UniqueId));
+                    }
+                }
+                _logger.Report($"[*] [DB] Removed {selected.Count} email(s) from [{sourceFolder.GetDisplayName()}] cache.");
+                if (sourceFolder != MailFolderType.Trash)
+                {
+                    _folderFetchedOnce[MailFolderType.Trash] = false;
+                }
+            }
+
             if (selected.Count > 1)
             {
                 var task = ExecuteImapTriageAsync(selected.Select(em => new PendingTriageItem { Email = em, Action = TriageActionType.Delete, SourceFolder = sourceFolder }).ToList());
@@ -2238,6 +2848,8 @@ namespace KerkenezMail.UI.Tabs
             }
             if (selected.Count == 0) return;
 
+            bool destUsesDb = _mailDb != null && _configService.Settings.IsFolderDatabaseEnabled(MailFolderType.Inbox);
+
             ResetInboxToolTip();
             _lvEmails.BeginUpdate();
             foreach (var email in selected)
@@ -2248,7 +2860,7 @@ namespace KerkenezMail.UI.Tabs
                 lock (_folderStorage)
                 {
                     _folderStorage[_currentFolder].Remove(email);
-                    if (_folderStorage.TryGetValue(MailFolderType.Inbox, out var inboxList))
+                    if (!destUsesDb && _folderStorage.TryGetValue(MailFolderType.Inbox, out var inboxList))
                     {
                         bool exists = email.UniqueId > 0
                             ? inboxList.Any(i => i.UniqueId == email.UniqueId && string.Equals(i.AccountName, email.AccountName, StringComparison.OrdinalIgnoreCase))
@@ -2303,6 +2915,19 @@ namespace KerkenezMail.UI.Tabs
             }
 
             var sourceFolder = _currentFolder;
+            if (_mailDb != null && _configService.Settings.IsFolderDatabaseEnabled(sourceFolder))
+            {
+                foreach (var grp in selected.GroupBy(ResolveAccountId))
+                {
+                    if (!string.IsNullOrWhiteSpace(grp.Key))
+                    {
+                        _mailDb.DeleteEmails(grp.Key, sourceFolder, grp.Select(em => em.UniqueId));
+                    }
+                }
+                _logger.Report($"[*] [DB] Removed {selected.Count} email(s) from [{sourceFolder.GetDisplayName()}] cache.");
+                _folderFetchedOnce[MailFolderType.Inbox] = false;
+            }
+
             if (selected.Count > 1)
             {
                 var task = ExecuteImapTriageAsync(selected.Select(em => new PendingTriageItem { Email = em, Action = TriageActionType.MoveToInbox, SourceFolder = sourceFolder }).ToList());
@@ -2385,6 +3010,35 @@ namespace KerkenezMail.UI.Tabs
             }
 
             await Task.WhenAll(tasks);
+
+            if (_mailDb != null && _configService.Settings.EnableMailDatabase)
+            {
+                int archivedRemoved = 0;
+                foreach (var item in archiveItems)
+                {
+                    if (item.SourceFolder != MailFolderType.Archive && _configService.Settings.IsFolderDatabaseEnabled(item.SourceFolder))
+                    {
+                        string accId = ResolveAccountId(item.Email);
+                        if (!string.IsNullOrWhiteSpace(accId))
+                        {
+                            _mailDb.DeleteEmails(accId, item.SourceFolder, new[] { item.Email.UniqueId });
+                            archivedRemoved++;
+                        }
+                    }
+                }
+                if (archivedRemoved > 0)
+                {
+                    _logger.Report($"[*] [DB] Removed {archivedRemoved} archived email(s) from source folder cache.");
+                }
+                if (archiveItems.Count > 0)
+                {
+                    _folderFetchedOnce[MailFolderType.Archive] = false;
+                }
+                if (moveToInboxItems.Count > 0)
+                {
+                    _folderFetchedOnce[MailFolderType.Inbox] = false;
+                }
+            }
         }
 
         private void TrackInFlightTask(Task task)
@@ -2450,6 +3104,21 @@ namespace KerkenezMail.UI.Tabs
             }
         }
 
+        private void CloseAskMoreSessionForEmail(EmailItem email)
+        {
+            string key = AskMoreSession.BuildKey(email);
+            _askMoreSessions?.Remove(key);
+            if (_openAskMoreForms != null && _openAskMoreForms.TryGetValue(key, out var openForm))
+            {
+                _openAskMoreForms.Remove(key);
+                lock (_lruLock) { _openAskMoreKeys.Remove(key); }
+                if (!openForm.IsDisposed)
+                {
+                    try { openForm.Close(); } catch { }
+                }
+            }
+        }
+
         private void ClearAskMoreSessionsForFolder(MailFolderType folder)
         {
             if (_askMoreSessions == null || _askMoreSessions.Count == 0) return;
@@ -2465,6 +3134,7 @@ namespace KerkenezMail.UI.Tabs
                 if (_openAskMoreForms != null && _openAskMoreForms.TryGetValue(key, out var openForm))
                 {
                     _openAskMoreForms.Remove(key);
+                    lock (_lruLock) { _openAskMoreKeys.Remove(key); }
                     if (!openForm.IsDisposed)
                     {
                         try { openForm.Close(); } catch { }
@@ -2477,6 +3147,8 @@ namespace KerkenezMail.UI.Tabs
         {
             var email = GetCurrentPreviewEmail();
             if (email == null || _configService.Settings.IsAiDisabled) return;
+
+            EnsureEmailBodyLoaded(email);
 
             string key = AskMoreSession.BuildKey(email);
             if (_openAskMoreForms != null && _openAskMoreForms.TryGetValue(key, out var existing) && !existing.IsDisposed)
@@ -2516,8 +3188,10 @@ namespace KerkenezMail.UI.Tabs
                 this.FindForm());
 
             _openAskMoreForms[key] = popup;
+            lock (_lruLock) { _openAskMoreKeys.Add(key); }
             popup.FormClosed += (s, args) =>
             {
+                lock (_lruLock) { _openAskMoreKeys.Remove(key); }
                 if (_openAskMoreForms != null && _openAskMoreForms.TryGetValue(key, out var tracked) && ReferenceEquals(tracked, popup))
                 {
                     _openAskMoreForms.Remove(key);
@@ -2584,6 +3258,13 @@ namespace KerkenezMail.UI.Tabs
 
                     foreach (var email in _emails)
                     {
+                        bool wasLoaded = email.IsBodyLoaded;
+                        if (!wasLoaded && _mailDb != null && _configService.Settings.EnableMailDatabase)
+                        {
+                            ResolveAccountId(email);
+                            _mailDb.LoadEmailBody(email);
+                        }
+
                         sb.AppendLine($"## [{email.AccountName}] {email.Subject}");
                         sb.AppendLine($"- **From:** {email.Sender}");
                         sb.AppendLine($"- **Date:** {email.DateString}");
@@ -2601,6 +3282,11 @@ namespace KerkenezMail.UI.Tabs
                         sb.AppendLine();
                         sb.AppendLine("---");
                         sb.AppendLine();
+
+                        if (!wasLoaded && GetCurrentPreviewEmail() != email)
+                        {
+                            email.UnloadBody();
+                        }
                     }
 
                     File.WriteAllText(sfd.FileName, sb.ToString(), Encoding.UTF8);
@@ -2640,6 +3326,7 @@ namespace KerkenezMail.UI.Tabs
             try
             {
                 _logger?.Report($"[*] Opening \"{email.Subject}\" in default web browser...");
+                EnsureEmailBodyLoaded(email);
 
                 string? htmlContent = email.HtmlBody;
 
@@ -2658,6 +3345,12 @@ namespace KerkenezMail.UI.Tabs
                             if (!string.IsNullOrWhiteSpace(htmlContent))
                             {
                                 email.HtmlBody = htmlContent;
+                                if (_mailDb != null && _configService.Settings.IsFolderDatabaseEnabled(email.Folder))
+                                {
+                                    ResolveAccountId(email);
+                                    _mailDb.UpdateEmailHtmlBody(email);
+                                    _logger?.Report($"[✓] [DB] Stored fetched HTML body for \"{TruncateForLog(email.Subject)}\" ({email.Folder.GetDisplayName()}).");
+                                }
                             }
                         }
                         catch { }
@@ -3329,7 +4022,9 @@ namespace KerkenezMail.UI.Tabs
                     att.PartIndex,
                     att.FileName,
                     destPath,
-                    _logger);
+                    _logger,
+                    folderType: email.Folder,
+                    partSpecifier: att.PartSpecifier);
 
                 if (success)
                 {
@@ -3413,7 +4108,9 @@ namespace KerkenezMail.UI.Tabs
                         att.PartIndex,
                         att.FileName,
                         destPath,
-                        _logger);
+                        _logger,
+                        folderType: email.Folder,
+                        partSpecifier: att.PartSpecifier);
 
                     if (success) successCount++;
                 }

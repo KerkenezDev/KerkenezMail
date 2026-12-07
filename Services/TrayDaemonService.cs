@@ -23,10 +23,12 @@ namespace KerkenezMail.Services
     public class TrayDaemonService : IDisposable
     {
         private readonly ConfigService _configService;
+        private readonly MailDatabaseService _mailDb;
         private readonly HashSet<string> _seenUnreadUids = new HashSet<string>();
         private readonly SemaphoreSlim _checkLock = new SemaphoreSlim(1, 1);
         private System.Threading.Timer? _pollTimer;
         private CancellationTokenSource? _cts;
+        private DateTime _lastMaintenanceUtc = DateTime.MinValue;
         private bool _isDisposed;
 
         public event Action<int, string>? UnreadStatusUpdated;
@@ -35,9 +37,13 @@ namespace KerkenezMail.Services
         public int CurrentUnreadCount { get; private set; } = 0;
         public bool IsChecking { get; private set; }
 
-        public TrayDaemonService(ConfigService? configService = null)
+        public TrayDaemonService(ConfigService? configService = null, MailDatabaseService? mailDb = null)
         {
             _configService = configService ?? new ConfigService();
+            _mailDb = mailDb ?? new MailDatabaseService(
+                ConfigService.MailDatabaseFilePath,
+                new MailDbKeyVaultService(ConfigService.MailDbKeyFilePath),
+                isDaemonMode: true);
         }
 
         public void Start()
@@ -106,10 +112,11 @@ namespace KerkenezMail.Services
 
                 var checkTasks = accounts.Select(async account =>
                 {
-                    return await CheckAccountUnreadAsync(account, settings.EnableTrayNotifications, _cts?.Token ?? CancellationToken.None);
+                    return await CheckAccountUnreadAsync(account, settings, _cts?.Token ?? CancellationToken.None);
                 });
 
                 var results = await Task.WhenAll(checkTasks);
+                bool anyWroteToDb = false;
 
                 foreach (var res in results)
                 {
@@ -119,10 +126,33 @@ namespace KerkenezMail.Services
                         currentCycleSeenUids.Add(uidKey);
                     }
                     newNotifications.AddRange(res.NewNotifications);
+                    if (res.WroteToDb) anyWroteToDb = true;
                 }
 
                 // Clean up stale UIDs from tracker that are no longer unread
                 _seenUnreadUids.RemoveWhere(uid => !currentCycleSeenUids.Contains(uid));
+
+                if (settings.EnableMailDatabase)
+                {
+                    if (anyWroteToDb)
+                    {
+                        MailDatabaseService.SignalExternalChange();
+                    }
+
+                    if ((DateTime.UtcNow - _lastMaintenanceUtc).TotalHours >= 6)
+                    {
+                        try
+                        {
+                            _mailDb.PruneByFolderRules(settings.GetAllFolderCacheRules(), removeDisabledFolders: true);
+                            _mailDb.RotateEncryptionKey(
+                                force: false,
+                                rotationDays: settings.MailDbKeyRotationDays,
+                                ct: _cts?.Token ?? CancellationToken.None);
+                            _lastMaintenanceUtc = DateTime.UtcNow;
+                        }
+                        catch { }
+                    }
+                }
 
                 CurrentUnreadCount = totalUnread;
 
@@ -146,19 +176,21 @@ namespace KerkenezMail.Services
                 IsChecking = false;
                 _checkLock.Release();
 
-                // Ultra-aggressive memory compaction to maintain sub-5MB idle footprint
+                // Release SQLite pools & compact memory to maintain sub-5MB idle footprint
+                MailDatabaseService.ReleaseNativePools();
                 NativeMethods.TrimWorkingSet();
             }
         }
 
-        private async Task<(int UnreadCount, List<string> FoundUids, List<UnreadNotificationInfo> NewNotifications)> CheckAccountUnreadAsync(
+        private async Task<(int UnreadCount, List<string> FoundUids, List<UnreadNotificationInfo> NewNotifications, bool WroteToDb)> CheckAccountUnreadAsync(
             EmailAccount account,
-            bool fetchHeadersForNotification,
+            AppSettings settings,
             CancellationToken ct)
         {
             var foundUids = new List<string>();
             var newNotifs = new List<UnreadNotificationInfo>();
             int unreadCount = 0;
+            bool wroteToDb = false;
 
             using var client = new ImapClient();
             try
@@ -172,49 +204,181 @@ namespace KerkenezMail.Services
                 var inbox = client.Inbox;
                 await inbox.OpenAsync(FolderAccess.ReadOnly, ct);
 
+                uint uidValidity = inbox.UidValidity;
                 var unreadUids = await inbox.SearchAsync(SearchQuery.NotSeen, ct);
                 unreadCount = unreadUids.Count;
 
-                var newUidsToFetch = new List<UniqueId>();
+                bool cacheInboxInDb = settings.IsFolderDatabaseEnabled(MailFolderType.Inbox);
+                int inboxRetentionDays = settings.GetFolderRetentionDays(MailFolderType.Inbox);
 
-                foreach (var uid in unreadUids)
+                if (cacheInboxInDb)
                 {
-                    string uidKey = $"{account.Id}:{uid.Id}";
-                    foundUids.Add(uidKey);
-
-                    if (!_seenUnreadUids.Contains(uidKey))
+                    var existingStates = _mailDb.GetFolderUidStates(account.Id, MailFolderType.Inbox);
+                    var unreadDict = new Dictionary<uint, bool>(unreadUids.Count);
+                    foreach (var uid in unreadUids)
                     {
-                        _seenUnreadUids.Add(uidKey);
-                        if (fetchHeadersForNotification)
+                        unreadDict[uid.Id] = false; // false = unread
+                    }
+
+                    bool uidReset = _mailDb.SyncFolderFlagsAndDeletions(
+                        account.Id,
+                        MailFolderType.Inbox,
+                        uidValidity,
+                        allServerUids: null,
+                        readFlagUpdates: unreadDict,
+                        unreadCount: unreadCount,
+                        markMissingUnreadAsRead: true);
+
+                    if (uidReset)
+                    {
+                        existingStates.Clear();
+                    }
+
+                    var newlyDiscoveredUids = new HashSet<uint>();
+                    foreach (var uid in unreadUids)
+                    {
+                        string uidKey = $"{account.Id}:{uid.Id}";
+                        foundUids.Add(uidKey);
+
+                        bool alreadyNotifiedInDb = existingStates.TryGetValue(uid.Id, out var st) && st.WasNotified;
+                        if (!alreadyNotifiedInDb && !_seenUnreadUids.Contains(uidKey))
                         {
-                            newUidsToFetch.Add(uid);
+                            _seenUnreadUids.Add(uidKey);
+                            newlyDiscoveredUids.Add(uid.Id);
                         }
                     }
-                }
 
-                // If notifications are enabled, fetch lightweight Envelopes (Subject + From) only for newly discovered unread emails
-                if (fetchHeadersForNotification && newUidsToFetch.Count > 0)
-                {
-                    // Limit notification headers batch to 5 to avoid memory surge
-                    var targetUids = newUidsToFetch.Take(5).ToList();
-                    var summaries = await inbox.FetchAsync(targetUids, MessageSummaryItems.Envelope | MessageSummaryItems.UniqueId, ct);
+                    // Stream up to 10 latest unread emails needing full body cache 1-by-1 and discard immediately
+                    int cacheCap = Math.Min(Math.Max(1, settings.MaxEmailsPerAccount), 10);
+                    var uidsToCache = unreadUids
+                        .Reverse()
+                        .Where(u => !existingStates.TryGetValue(u.Id, out var st) || !st.HasFullBody)
+                        .Take(cacheCap)
+                        .ToList();
 
-                    foreach (var s in summaries)
+                    var handledNotifs = new HashSet<uint>();
+                    foreach (var uid in uidsToCache)
                     {
-                        string sender = s.Envelope?.From?.Mailboxes?.FirstOrDefault()?.ToString() 
-                                     ?? s.Envelope?.From?.ToString() 
-                                     ?? "(Unknown Sender)";
-                        string subject = string.IsNullOrWhiteSpace(s.Envelope?.Subject) 
-                                     ? "(No Subject)" 
-                                     : s.Envelope.Subject;
-
-                        newNotifs.Add(new UnreadNotificationInfo
+                        if (ct.IsCancellationRequested) break;
+                        try
                         {
-                            AccountName = account.Name,
-                            Sender = sender,
-                            Subject = subject,
-                            Date = s.Envelope?.Date ?? DateTimeOffset.Now
-                        });
+                            var emailItem = await ImapService.FetchEmailWithoutAttachmentsAsync(
+                                inbox,
+                                account,
+                                uid,
+                                uidValidity,
+                                MailFolderType.Inbox,
+                                isRead: false,
+                                ct);
+                            if (emailItem == null) continue;
+
+                            bool isNewNotif = newlyDiscoveredUids.Contains(uid.Id);
+                            var upsertRes = _mailDb.UpsertEmail(
+                                emailItem,
+                                inboxRetentionDays,
+                                markNotified: isNewNotif || settings.EnableTrayNotifications,
+                                preserveExistingSummary: true);
+
+                            if (upsertRes.StoredCount > 0)
+                            {
+                                wroteToDb = true;
+                            }
+
+                            if (isNewNotif && settings.EnableTrayNotifications && newNotifs.Count < 5)
+                            {
+                                newNotifs.Add(new UnreadNotificationInfo
+                                {
+                                    AccountName = account.Name,
+                                    Sender = emailItem.Sender,
+                                    Subject = emailItem.Subject,
+                                    Date = emailItem.Date
+                                });
+                            }
+
+                            handledNotifs.Add(uid.Id);
+                        }
+                        catch
+                        {
+                            // Continue streaming remaining messages cleanly
+                        }
+                    }
+
+                    // For any remaining newly discovered unread UIDs not streamed above, fetch lightweight Envelopes if needed
+                    var remainingNewUids = newlyDiscoveredUids
+                        .Where(id => !handledNotifs.Contains(id))
+                        .ToList();
+
+                    if (remainingNewUids.Count > 0)
+                    {
+                        if (settings.EnableTrayNotifications && newNotifs.Count < 5)
+                        {
+                            int slotsLeft = 5 - newNotifs.Count;
+                            var envUids = remainingNewUids.Take(slotsLeft).Select(id => new UniqueId(id)).ToList();
+                            var summaries = await inbox.FetchAsync(envUids, MessageSummaryItems.Envelope | MessageSummaryItems.UniqueId, ct);
+
+                            foreach (var s in summaries)
+                            {
+                                string sender = s.Envelope?.From?.Mailboxes?.FirstOrDefault()?.ToString()
+                                             ?? s.Envelope?.From?.ToString()
+                                             ?? "(Unknown Sender)";
+                                string subject = string.IsNullOrWhiteSpace(s.Envelope?.Subject)
+                                             ? "(No Subject)"
+                                             : s.Envelope.Subject;
+
+                                newNotifs.Add(new UnreadNotificationInfo
+                                {
+                                    AccountName = account.Name,
+                                    Sender = sender,
+                                    Subject = subject,
+                                    Date = s.Envelope?.Date ?? DateTimeOffset.Now
+                                });
+                            }
+                        }
+
+                        _mailDb.MarkUidsNotified(account.Id, MailFolderType.Inbox, remainingNewUids);
+                    }
+                }
+                else
+                {
+                    var newUidsToFetch = new List<UniqueId>();
+
+                    foreach (var uid in unreadUids)
+                    {
+                        string uidKey = $"{account.Id}:{uid.Id}";
+                        foundUids.Add(uidKey);
+
+                        if (!_seenUnreadUids.Contains(uidKey))
+                        {
+                            _seenUnreadUids.Add(uidKey);
+                            if (settings.EnableTrayNotifications)
+                            {
+                                newUidsToFetch.Add(uid);
+                            }
+                        }
+                    }
+
+                    if (settings.EnableTrayNotifications && newUidsToFetch.Count > 0)
+                    {
+                        var targetUids = newUidsToFetch.Take(5).ToList();
+                        var summaries = await inbox.FetchAsync(targetUids, MessageSummaryItems.Envelope | MessageSummaryItems.UniqueId, ct);
+
+                        foreach (var s in summaries)
+                        {
+                            string sender = s.Envelope?.From?.Mailboxes?.FirstOrDefault()?.ToString()
+                                         ?? s.Envelope?.From?.ToString()
+                                         ?? "(Unknown Sender)";
+                            string subject = string.IsNullOrWhiteSpace(s.Envelope?.Subject)
+                                         ? "(No Subject)"
+                                         : s.Envelope.Subject;
+
+                            newNotifs.Add(new UnreadNotificationInfo
+                            {
+                                AccountName = account.Name,
+                                Sender = sender,
+                                Subject = subject,
+                                Date = s.Envelope?.Date ?? DateTimeOffset.Now
+                            });
+                        }
                     }
                 }
 
@@ -225,7 +389,7 @@ namespace KerkenezMail.Services
                 // Silently handle transient connection errors in daemon polling
             }
 
-            return (unreadCount, foundUids, newNotifs);
+            return (unreadCount, foundUids, newNotifs, wroteToDb);
         }
 
         public void Dispose()

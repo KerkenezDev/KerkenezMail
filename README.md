@@ -6,12 +6,12 @@
 [![WinGet](https://img.shields.io/badge/WinGet-KerkenezDev.Mail-0078D6?logo=windows-terminal&logoColor=white)](https://github.com/microsoft/winget-pkgs)
 [![Mail Engine](https://img.shields.io/badge/IMAP%20%26%20SMTP-MailKit%204.17-orange)](https://github.com/jstedfast/MailKit)
 [![AI Engine](https://img.shields.io/badge/AI%20Engine-Optional%20(Local%20%2F%20Cloud%20%2F%20Disabled)-blue)](https://github.com/ggerganov/llama.cpp)
-[![Security](https://img.shields.io/badge/Security-Windows%20DPAPI%20Encrypted-green)](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.protecteddata)
+[![Security](https://img.shields.io/badge/Security-AES--256--GCM%20%2B%20Windows%20DPAPI-green)](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.protecteddata)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
 **Kerkenez Mail** is a native Win32/Windows desktop email client engineered for speed, privacy, and full control over your inbox. Built with .NET 10 and MailKit, it delivers full IMAP folder navigation, real-time push email (RFC 2177 IDLE), rich SMTP mail composing with Markdown, attachment handling, and modern OAuth2 authentication — paired with an **entirely optional modular AI engine** for intelligent priority triage and executive email summarization.
 
-Whether you run it as a pure, lightweight email client with **zero AI overhead**, or supercharge it with local **llama.cpp / Ollama** or **Cloud APIs**, Kerkenez Mail adapts to your workflow with a native Windows footprint, background system tray daemon, and bank-grade DPAPI encryption.
+Whether you run it as a pure, lightweight email client with **zero AI overhead**, or supercharge it with local **llama.cpp / Ollama** or **Cloud APIs**, Kerkenez Mail adapts to your workflow with a lightweight encrypted local SQLite mail cache, native Windows footprint, background system tray daemon, and bank-grade DPAPI protection.
 
 ---
 
@@ -37,6 +37,13 @@ winget install KerkenezDev.Mail
 - **Triage & Organization**: Move emails between folders, archive correspondence, send unwanted messages to Trash, or recover false-positives with the dedicated **Move to Inbox** action in Spam.
 - **Strict Folder Isolation**: Independent sync queues with immediate cancellation of previous operations when switching folders to eliminate race conditions.
 - **Smart Refresh**: Parallel multi-account fetching with per-account and global sync triggers.
+
+### 🗄️ Encrypted Local Mail Database (SQLite + Per-Folder Retention)
+- **Shared Multi-Process Cache**: Uses WAL-mode SQLite (`Microsoft.Data.Sqlite`) accessible safely by both the main WinForms UI and the background tray daemon (`--daemon`).
+- **Per-Folder Optional Caching & Retention**: Independently enable or disable local storage and configure email-date retention durations (`1–3650` days or **Forever**) per folder (**Inbox**, **Sent**, **Archived**, **Spam**, **Trash**). Defaults: **Inbox** (`30` days, UI + Daemon), **Sent** & **Archived** (**Forever**, UI only), and **Spam** & **Trash** (disabled by default).
+- **Zero-Attachment Sync**: Queries IMAP `BODYSTRUCTURE` + `GetBodyPartAsync` so email attachments are never auto-downloaded or stored in the database — attachments are downloaded strictly on demand in the UI.
+- **Strict Lazy Loading**: Folder lists load encrypted envelope metadata without decrypting full bodies; bodies load lazily on demand (20-email RAM LRU in the UI). The background tray daemon stays strictly **Inbox-only**, lazy-loads SQLite, streams unread emails one by one, and immediately releases pools to maintain its **< 5 MB** idle RAM footprint.
+- **Live Storage Logs**: Transparent `[DB]` log entries in **Live Logs** for cache pulls, delta sync cache hits, stored vs. retention-skipped counts, lazy body decryptions, summary persistence, and pruning.
 
 ### ⚡ Real-Time Push Email (Live IMAP IDLE)
 - **RFC 2177 IDLE Engine**: Keep a persistent, low-power socket connection to your IMAP mail server.
@@ -70,6 +77,7 @@ Automatically scores and tags incoming unread emails so you can focus on what ma
 ### 📝 Executive Summaries
 - Generates concise 1–3 sentence executive briefs in an objective third-person perspective.
 - Full anti-scratchpad parsing for **Reasoning Models** (`DeepSeek-R1`, `Qwen-R1`): automatically strips internal `<think>...</think>` monologues and delivers only the clean summary.
+- Persists completed AI summaries inside the encrypted local cache so app restarts don't re-run LLM inference.
 - Preserves full email text alongside the summary card for instant reference.
 
 ### 🔋 Dynamic Battery Saver & Power Management
@@ -94,6 +102,11 @@ Automatically scores and tags incoming unread emails so you can focus on what ma
 ### 🛡️ Windows DPAPI Credential Protection
 - All email passwords, OAuth tokens, and Cloud API keys are encrypted at rest using Windows Data Protection API (`ProtectedData.Protect` tied to your Windows user account).
 - Plaintext credentials exist only in volatile RAM during active network handshakes.
+
+### 🔐 Rotating 256-Character AES-256-GCM Mail Cache Encryption
+- Envelope metadata and GZip-compressed email bodies are encrypted with **AES-256-GCM** using **HKDF-SHA256** per-blob derived keys and Additional Authenticated Data (AAD) bound to `(accountId, folder, uid, blobKind)` to detect cross-row or cross-folder tampering.
+- Rotating 256-character CSPRNG master keys (1,536 bits of entropy) live in DPAPI-encrypted `dbkey.dat`, are leased transiently into zeroized byte buffers (`CryptographicOperations.ZeroMemory`), and rotate crash-safely in 50-row batches on a configurable schedule or on demand.
+- Isolated from `accounts.dat` so shared account credentials remain 100% compatible with **KerkenezCalendar**.
 
 ---
 
@@ -133,7 +146,9 @@ Automatically scores and tags incoming unread emails so you can focus on what ma
 ## 📁 Storage Architecture
 
 Kerkenez Mail stores all user state under standard Windows AppData:
-- **`%APPDATA%\Kerkenez\mail\config.json`**: Application preferences, UI scale, and AI configuration.
+- **`%APPDATA%\Kerkenez\mail\config.json`**: Application preferences, UI scale, per-folder database retention rules, and AI configuration.
+- **`%APPDATA%\Kerkenez\mail\mailcache.db`**: Encrypted SQLite WAL mail cache (headers, compressed bodies, AI summaries; zero attachments).
+- **`%APPDATA%\Kerkenez\mail\dbkey.dat`**: Windows DPAPI-protected vault storing the rotating 256-character AES-256-GCM master keys.
 - **`%APPDATA%\Kerkenez\accounts.dat`**: DPAPI-encrypted email account profiles (shared across the **Kerkenez** suite).
 - **`%TEMP%\Kerkenez\mail\`**: Temporary preview cache, cleaned automatically upon process exit.
 

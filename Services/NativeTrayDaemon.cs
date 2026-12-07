@@ -344,6 +344,7 @@ namespace KerkenezMail.Services
                 _idleTrimTimer?.Dispose();
                 _idleTrimTimer = null;
                 _daemonService.Dispose();
+                MailDatabaseService.ReleaseNativePools();
 
                 ConfigService.CleanTempFolder();
             }

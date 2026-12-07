@@ -210,6 +210,7 @@ namespace KerkenezMail.UI
             _notifyIcon.Visible = false;
             _notifyIcon.Dispose();
             _daemonService.Dispose();
+            MailDatabaseService.ReleaseNativePools();
             ConfigService.CleanTempFolder();
             base.ExitThreadCore();
         }

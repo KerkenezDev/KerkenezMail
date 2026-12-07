@@ -97,6 +97,132 @@ namespace KerkenezMail.Models
         // Attachment Download Options
         public string AttachmentDownloadPath { get; set; } = string.Empty;
 
+        // Local Encrypted Mail Database Options
+        public bool EnableMailDatabase { get; set; } = true;
+        public int MailDbRetentionDays { get; set; } = 30;
+        public int MailDbKeyRotationDays { get; set; } = 30;
+        public Dictionary<string, MailFolderCacheRule> MailDbFolderRules { get; set; } = CreateDefaultFolderCacheRules();
+
+        public static Dictionary<string, MailFolderCacheRule> CreateDefaultFolderCacheRules(int inboxRetentionDays = 30)
+        {
+            var dict = new Dictionary<string, MailFolderCacheRule>(StringComparer.OrdinalIgnoreCase);
+            foreach (MailFolderType folder in Enum.GetValues(typeof(MailFolderType)))
+            {
+                dict[folder.ToString()] = CreateDefaultRuleForFolder(folder, inboxRetentionDays);
+            }
+            return dict;
+        }
+
+        public static MailFolderCacheRule CreateDefaultRuleForFolder(MailFolderType folder, int inboxRetentionDays = 30)
+        {
+            return folder switch
+            {
+                MailFolderType.Inbox => new MailFolderCacheRule
+                {
+                    Enabled = true,
+                    RetentionDays = Math.Clamp(inboxRetentionDays, 0, 3650)
+                },
+                MailFolderType.Sent => new MailFolderCacheRule
+                {
+                    Enabled = true,
+                    RetentionDays = 0
+                },
+                MailFolderType.Archive => new MailFolderCacheRule
+                {
+                    Enabled = true,
+                    RetentionDays = 0
+                },
+                MailFolderType.Spam => new MailFolderCacheRule
+                {
+                    Enabled = false,
+                    RetentionDays = 7
+                },
+                MailFolderType.Trash => new MailFolderCacheRule
+                {
+                    Enabled = false,
+                    RetentionDays = 7
+                },
+                _ => new MailFolderCacheRule { Enabled = false, RetentionDays = 30 }
+            };
+        }
+
+        public MailFolderCacheRule GetFolderCacheRule(MailFolderType folder)
+        {
+            if (MailDbFolderRules != null)
+            {
+                string key = folder.ToString();
+                if (MailDbFolderRules.TryGetValue(key, out var exact) && exact != null)
+                {
+                    return new MailFolderCacheRule
+                    {
+                        Enabled = exact.Enabled,
+                        RetentionDays = Math.Clamp(exact.RetentionDays, 0, 3650)
+                    };
+                }
+
+                foreach (var kv in MailDbFolderRules)
+                {
+                    if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) && kv.Value != null)
+                    {
+                        return new MailFolderCacheRule
+                        {
+                            Enabled = kv.Value.Enabled,
+                            RetentionDays = Math.Clamp(kv.Value.RetentionDays, 0, 3650)
+                        };
+                    }
+                }
+            }
+
+            return CreateDefaultRuleForFolder(folder, MailDbRetentionDays);
+        }
+
+        public bool IsFolderDatabaseEnabled(MailFolderType folder) =>
+            EnableMailDatabase && GetFolderCacheRule(folder).Enabled;
+
+        public int GetFolderRetentionDays(MailFolderType folder) =>
+            Math.Clamp(GetFolderCacheRule(folder).RetentionDays, 0, 3650);
+
+        public void SetFolderCacheRule(MailFolderType folder, bool enabled, int retentionDays)
+        {
+            MailDbFolderRules ??= new Dictionary<string, MailFolderCacheRule>(StringComparer.OrdinalIgnoreCase);
+
+            string canonicalKey = folder.ToString();
+            var keysToRemove = new List<string>();
+            foreach (var k in MailDbFolderRules.Keys)
+            {
+                if (string.Equals(k, canonicalKey, StringComparison.OrdinalIgnoreCase) && !string.Equals(k, canonicalKey, StringComparison.Ordinal))
+                {
+                    keysToRemove.Add(k);
+                }
+            }
+            foreach (var k in keysToRemove)
+            {
+                MailDbFolderRules.Remove(k);
+            }
+
+            int clampedDays = Math.Clamp(retentionDays, 0, 3650);
+            MailDbFolderRules[canonicalKey] = new MailFolderCacheRule
+            {
+                Enabled = enabled,
+                RetentionDays = clampedDays
+            };
+
+            if (folder == MailFolderType.Inbox)
+            {
+                MailDbRetentionDays = clampedDays;
+            }
+        }
+
+        public Dictionary<MailFolderType, MailFolderCacheRule> GetAllFolderCacheRules()
+        {
+            var result = new Dictionary<MailFolderType, MailFolderCacheRule>();
+            foreach (MailFolderType folder in Enum.GetValues(typeof(MailFolderType)))
+            {
+                result[folder] = GetFolderCacheRule(folder);
+            }
+            return result;
+        }
+
         public string GetEffectiveAttachmentDownloadPath()
         {
             if (!string.IsNullOrWhiteSpace(AttachmentDownloadPath) && Directory.Exists(AttachmentDownloadPath))
