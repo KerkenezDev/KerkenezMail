@@ -302,6 +302,11 @@ namespace KerkenezMail.Languages
             Set(StringKeys.SettingsMaxEmails,            "Max Emails per Account:");
             Set(StringKeys.SettingsOnlyUnread,           "Fetch only unread messages (uncheck to pull all recent emails from INBOX)");
             Set(StringKeys.SettingsMarkAsSeen,           "Mark emails as read on IMAP server upon fetching (\\Seen flag)");
+            Set(StringKeys.SettingsReadSyncModeLabel,  "Read Status Sync:");
+            Set(StringKeys.SettingsReadSyncModeNever,  "Do not automatically mark as read");
+            Set(StringKeys.SettingsReadSyncModeDuringFetch, "Mark emails as read during fetch");
+            Set(StringKeys.SettingsReadSyncModeAfterRead, "Mark emails as read after reading in app");
+            Set(StringKeys.SettingsReadSyncModeDesc,   "\"After reading in app\" batches read updates over a short grace period (and persists across app close) before syncing \\Seen flags to IMAP and quietly clearing the tray unread badge when 0 unread remain.");
             Set(StringKeys.SettingsMultiSelectPreview,   "Multi-select preview email (Ctrl+click):");
             Set(StringKeys.SettingsMultiSelectLast,      "Show last selected email (Default)");
             Set(StringKeys.SettingsMultiSelectFirst,     "Show first selected email");
@@ -422,6 +427,80 @@ namespace KerkenezMail.Languages
             Set(StringKeys.StatusStartingUp,             "Starting up...");
             Set(StringKeys.StatusDisabledClassic,        "Disabled (Classic Mail)");
             Set(StringKeys.StatusModelLoadFailed,        "Model could not be loaded");
+
+            // --- 10. Drafts & Agent ---
+            Set(StringKeys.NavDrafts,                    "Drafts");
+            Set(StringKeys.DraftsTitle,                  "Saved Drafts");
+            Set(StringKeys.DraftsNewBtn,                 "New Draft");
+            Set(StringKeys.DraftsOpenBtn,                "Open & Edit / Send");
+            Set(StringKeys.DraftsDeleteBtn,              "Delete Draft");
+            Set(StringKeys.DraftsSyncServerBtn,          "Sync Server Drafts");
+            Set(StringKeys.DraftsFilterAll,              "All");
+            Set(StringKeys.DraftsFilterAgent,            "Agent");
+            Set(StringKeys.DraftsFilterLocal,            "Local");
+            Set(StringKeys.DraftsFilterServer,           "Server");
+            Set(StringKeys.DraftsBadgeAgent,             "🤖 Agent");
+            Set(StringKeys.DraftsBadgeLocal,             "✏️ Local");
+            Set(StringKeys.DraftsBadgeServer,            "☁️ Server");
+            Set(StringKeys.DraftsSyncedTag,              "Synced");
+            Set(StringKeys.DraftsEmptyHint,              "Select a draft to preview, or create a new draft.");
+            Set(StringKeys.DraftsDeleteConfirm,          "Delete the selected draft?");
+            Set(StringKeys.SendDraftSavedMsg,            "Draft saved.");
+
+            // --- 11. Agent / kmail Settings & Activity Logs ---
+            Set(StringKeys.SettingsSecAgent,             "🤖  Agent / kmail CLI & MCP Server");
+            Set(StringKeys.SettingsAgentEnableKmail,     "Enable kmail CLI & local MCP server (installs to %LOCALAPPDATA%\\Programs\\Kerkenez\\bin and adds to user PATH)");
+            Set(StringKeys.SettingsAgentStatusNotInstalled, "kmail is disabled / not installed yet.");
+            Set(StringKeys.SettingsAgentStatusInstalled, "Installed v{0} at {1} (PATH: {2})");
+            Set(StringKeys.SettingsAgentStatusUpdatePending, "Update pending: kmail.exe is currently locked by a running agent. Restart agent and click Update CLI.");
+            Set(StringKeys.SettingsAgentBtnInstallCli,    "Install CLI");
+            Set(StringKeys.SettingsAgentBtnUpdateCli,     "Update CLI");
+            Set(StringKeys.SettingsAgentBtnAddToPath,     "Add to PATH");
+            Set(StringKeys.SettingsAgentBtnRemoveFromPath,"Remove from PATH");
+            Set(StringKeys.SettingsAgentBtnRemoveCli,     "Remove CLI");
+            Set(StringKeys.SettingsAgentPathConfirmTitle, "Modify User PATH?");
+            Set(StringKeys.SettingsAgentAddPathConfirm,   "This will add the following folder to your Windows User PATH (registry key HKCU\\Environment\\Path):\n\n{0}\n\nDo you want to continue?");
+            Set(StringKeys.SettingsAgentRemovePathConfirm,"This will remove the following folder from your Windows User PATH (registry key HKCU\\Environment\\Path):\n\n{0}\n\nNote: Other Kerkenez suite tools in this folder (such as kticket) also use this PATH entry. Continue?");
+            Set(StringKeys.SettingsAgentRemoveCliConfirmTitle, "Remove kmail CLI?");
+            Set(StringKeys.SettingsAgentRemoveCliConfirm, "This will delete kmail.exe from:\n{0}\n\nIf the bin folder becomes completely empty, its User PATH entry will also be removed. Continue?");
+            Set(StringKeys.SettingsAgentBtnCopyMcp,       "Copy MCP Config");
+            Set(StringKeys.SettingsAgentMcpCopied,       "kmail MCP configuration JSON copied to clipboard.");
+            Set(StringKeys.SettingsAgentSyncDrafts,      "Also mirror agent & local drafts to provider IMAP Drafts folder");
+            Set(StringKeys.SettingsAgentAllowIncomingAtt, "Allow agents to download safe incoming attachments (PDF, images, plain text only; executables/archives always blocked)");
+            Set(StringKeys.SettingsAgentMaxAttSizeMb,    "Max incoming attachment size (MB):");
+            Set(StringKeys.SettingsAgentAccountsHeader,  "Per-Account Agent Access:");
+            Set(StringKeys.SettingsAgentColAccount,      "Account");
+            Set(StringKeys.SettingsAgentColReadDraft,    "Allow Read & Draft");
+            Set(StringKeys.SettingsAgentColSendV2,       "Allow Send (V2)");
+            Set(StringKeys.SettingsAgentSendModeHeader,  "Sending Permission Mode:");
+            Set(StringKeys.SettingsAgentModeDraftsOnly,  "Drafts Only (Default — Active in V1)");
+            Set(StringKeys.SettingsAgentModePromptOnSend, "Prompt on Send (Recommended — V2)");
+            Set(StringKeys.SettingsAgentModeTrustedAuto, "Trusted Auto-Send (Opt-In — V2)");
+            Set(StringKeys.SettingsAgentV2Note,          "All 3 modes are active: Drafts Only, Prompt on Send (desktop approval), and Trusted Auto-Send (allowlist + rate/attachment guardrails).");
+            Set(StringKeys.SettingsAgentAllowlistHeader, "Trusted Recipient Allowlist (comma-separated emails or @domains, V2):");
+            Set(StringKeys.SettingsAgentUnrestrictedAuto, "Allow unrestricted auto-send outside allowlist (Advanced 24/7 warning — V2)");
+            Set(StringKeys.SettingsAgentOutboundAttHeader, "Allow outbound attachments from approved folder(s) (V2)");
+            Set(StringKeys.SettingsAgentAllowedFolders,  "Approved outbound attachment folder(s) (semicolon-separated, V2):");
+            Set(StringKeys.SettingsAgentRateLimitsHeader, "Rate & Recipient Caps (V2 — Max Sends/Hour | Max Recipients/Email):");
+            Set(StringKeys.LogsTabLive,                  "Live Logs");
+            Set(StringKeys.LogsTabAgentActivity,         "Agent Activity");
+            Set(StringKeys.LogsBtnRefreshActivity,       "Refresh");
+            Set(StringKeys.LogsBtnClearActivity,         "Clear Activity");
+            Set(StringKeys.LogsAgentEmpty,               "No agent activity recorded yet.");
+
+            // --- 12. V2 Send Approval Popup & Pause Controls ---
+            Set(StringKeys.ApprovalPopupTitle,           "Agent Requests to Send Email");
+            Set(StringKeys.ApprovalBtnApprove,           "Approve & Send");
+            Set(StringKeys.ApprovalBtnEditInApp,         "Edit in Kerkenez Mail");
+            Set(StringKeys.ApprovalBtnReject,            "Reject");
+            Set(StringKeys.ApprovalBtnRejectAllPause,    "Reject All & Pause (15m)");
+            Set(StringKeys.ApprovalCountdownFormat,      "Auto-rejects in {0}");
+            Set(StringKeys.ApprovalQueueBadge,           "Queue {0} of {1}");
+            Set(StringKeys.ApprovalExternalAttWarning,   "⚠️ WARNING: {0} attachment(s) are OUTSIDE your approved folders!");
+            Set(StringKeys.ApprovalExternalAttCheck,     "I explicitly approve attaching {0} file(s) outside approved folders");
+            Set(StringKeys.ApprovalScrollHint,           "Review full email body below (scroll if long):");
+            Set(StringKeys.SettingsAgentPausedBanner,    "⏸ Agent sending is paused until {0}.");
+            Set(StringKeys.SettingsAgentBtnResume,       "Resume Agent Sending");
         }
     }
 }

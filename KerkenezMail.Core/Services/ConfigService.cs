@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text.Json;
 using KerkenezMail.Models;
 
@@ -9,20 +10,82 @@ namespace KerkenezMail.Services
 {
     public class ConfigService
     {
+        private static string ResolveAppDataFolder()
+        {
+            string? overrideDir = Environment.GetEnvironmentVariable("KERKENEZ_MAIL_DATA_DIR");
+            if (!string.IsNullOrWhiteSpace(overrideDir))
+            {
+                return Path.GetFullPath(overrideDir);
+            }
+
+            return Path.Combine(SuiteFolder, "mail");
+        }
+
         public static readonly string SuiteFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "Kerkenez");
 
-        public static readonly string AppDataFolder = Path.Combine(SuiteFolder, "mail");
+        public static readonly string AppDataFolder = ResolveAppDataFolder();
 
         public static readonly string TempFolder = Path.Combine(
             Path.GetTempPath(),
             "Kerkenez", "mail");
 
+        public static readonly string AgentAttachmentTempFolder = Path.Combine(TempFolder, "agent-attachments");
+
         public static readonly string ConfigFilePath = Path.Combine(AppDataFolder, "config.json");
-        public static readonly string AccountsFilePath = Path.Combine(SuiteFolder, "accounts.dat");
+        public static readonly string AccountsFilePath = Path.Combine(
+            Environment.GetEnvironmentVariable("KERKENEZ_MAIL_DATA_DIR") is { Length: > 0 }
+                ? AppDataFolder
+                : SuiteFolder,
+            "accounts.dat");
         public static readonly string MailDatabaseFilePath = Path.Combine(AppDataFolder, "mailcache.db");
         public static readonly string MailDbKeyFilePath = Path.Combine(AppDataFolder, "dbkey.dat");
+        public static readonly string AgentPolicyFilePath = Path.Combine(AppDataFolder, "agent-policy.dat");
+
+        public static readonly string SuiteCliBinFolder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Programs", "Kerkenez", "bin");
+
+        public static readonly string KmailExePath = Path.Combine(SuiteCliBinFolder, "kmail.exe");
+
+        public static Func<string>? CurrentVersionProvider { get; set; }
+
+        public static string GetCurrentVersion()
+        {
+            if (CurrentVersionProvider != null)
+            {
+                try
+                {
+                    string provided = CurrentVersionProvider();
+                    if (!string.IsNullOrWhiteSpace(provided)) return provided;
+                }
+                catch { }
+            }
+
+            try
+            {
+                var infoVer = typeof(ConfigService).Assembly
+                    .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+                    .InformationalVersion;
+                if (!string.IsNullOrWhiteSpace(infoVer))
+                {
+                    int plusIdx = infoVer.IndexOf('+');
+                    string clean = (plusIdx > 0 ? infoVer.Substring(0, plusIdx) : infoVer).Trim();
+                    if (!string.IsNullOrEmpty(clean)) return clean;
+                }
+            }
+            catch { }
+
+            try
+            {
+                var ver = typeof(ConfigService).Assembly.GetName().Version;
+                if (ver != null) return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
+            }
+            catch { }
+
+            return "1.2.1";
+        }
 
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
@@ -111,7 +174,7 @@ namespace KerkenezMail.Services
 
             // If config doesn't exist, create default and save
             var defaults = AppSettings.CreateDefault();
-            defaults.AppVersion = UninstallRegistrationService.CurrentVersion;
+            defaults.AppVersion = GetCurrentVersion();
             SaveConfig(defaults);
             return defaults;
         }
@@ -166,6 +229,11 @@ namespace KerkenezMail.Services
 
             // 6. Heal Email / System settings
             if (s.MaxEmailsPerAccount <= 0) s.MaxEmailsPerAccount = 15;
+            if (!s.ReadSyncMode.HasValue || !Enum.IsDefined(typeof(ReadStatusSyncMode), s.ReadSyncMode.Value))
+            {
+                s.ReadSyncMode = s.MarkAsSeen ? ReadStatusSyncMode.DuringFetch : ReadStatusSyncMode.Never;
+            }
+            s.MarkAsSeen = (s.ReadSyncMode.Value == ReadStatusSyncMode.DuringFetch);
             if (s.TrayRefreshIntervalMinutes <= 0) s.TrayRefreshIntervalMinutes = 5;
             if (s.MailDbRetentionDays < 0) s.MailDbRetentionDays = 30;
             else if (s.MailDbRetentionDays > 3650) s.MailDbRetentionDays = 3650;
@@ -225,7 +293,7 @@ namespace KerkenezMail.Services
             if (s.AccountIds == null) s.AccountIds = new List<string>();
 
             // 7. Heal AppVersion
-            string currentVer = UninstallRegistrationService.CurrentVersion;
+            string currentVer = GetCurrentVersion();
             if (string.IsNullOrWhiteSpace(s.AppVersion) ||
                 !string.Equals(s.AppVersion.TrimStart('v', 'V'), currentVer.TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase))
             {
@@ -402,40 +470,10 @@ namespace KerkenezMail.Services
             }
         }
 
-        public static bool Uninstall()
+        public static bool DeleteAppDataFolder()
         {
             try
             {
-                // Remove Windows logon startup registry entry
-                try
-                {
-                    using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true);
-                    key?.DeleteValue("KerkenezMailTray", false);
-                    key?.DeleteValue("EmailSummarizerTray", false);
-                }
-                catch { }
-
-                // Remove Windows Uninstall / Add-Remove Programs registration
-                UninstallRegistrationService.Unregister();
-
-                // Remove Desktop and Start Menu shortcuts
-                ShortcutService.DeleteShortcuts();
-
-                // Clean temporary folder
-                CleanTempFolder();
-
-                // Signal background daemon to exit cleanly so mailcache.db / dbkey.dat handles are released before removal
-                try
-                {
-                    if (System.Threading.EventWaitHandle.TryOpenExisting(NativeTrayDaemon.ExitEventName, out var exitEvt))
-                    {
-                        exitEvt.Set();
-                        exitEvt.Dispose();
-                        System.Threading.Thread.Sleep(500);
-                    }
-                }
-                catch { }
-
                 try
                 {
                     MailDatabaseService.ReleaseNativePools();
@@ -445,13 +483,12 @@ namespace KerkenezMail.Services
                 if (Directory.Exists(AppDataFolder))
                 {
                     Directory.Delete(AppDataFolder, true);
-                    return true;
                 }
                 return true;
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[ConfigService] Error during uninstall: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"[ConfigService] Error deleting app data folder: {ex.Message}");
                 return false;
             }
         }

@@ -11,6 +11,7 @@ namespace KerkenezMail.Languages
         // ==========================================
         public const string NavInbox = "Nav.Inbox";
         public const string NavSendMail = "Nav.SendMail";
+        public const string NavDrafts = "Nav.Drafts";
         public const string NavAccounts = "Nav.Accounts";
         public const string NavSettings = "Nav.Settings";
         public const string NavLiveLogs = "Nav.LiveLogs";
@@ -305,6 +306,11 @@ namespace KerkenezMail.Languages
         public const string SettingsMaxEmails = "Settings.MaxEmails";
         public const string SettingsOnlyUnread = "Settings.OnlyUnread";
         public const string SettingsMarkAsSeen = "Settings.MarkAsSeen";
+        public const string SettingsReadSyncModeLabel = "Settings.ReadSyncModeLabel";
+        public const string SettingsReadSyncModeNever = "Settings.ReadSyncModeNever";
+        public const string SettingsReadSyncModeDuringFetch = "Settings.ReadSyncModeDuringFetch";
+        public const string SettingsReadSyncModeAfterRead = "Settings.ReadSyncModeAfterRead";
+        public const string SettingsReadSyncModeDesc = "Settings.ReadSyncModeDesc";
         public const string SettingsMultiSelectPreview = "Settings.MultiSelectPreview";
         public const string SettingsMultiSelectLast = "Settings.MultiSelectLast";
         public const string SettingsMultiSelectFirst = "Settings.MultiSelectFirst";
@@ -431,5 +437,84 @@ namespace KerkenezMail.Languages
         public const string StatusStartingUp = "Status.StartingUp";
         public const string StatusDisabledClassic = "Status.DisabledClassic";
         public const string StatusModelLoadFailed = "Status.ModelLoadFailed";
+
+        // ==========================================
+        // 10. Drafts View & Composer Draft Support
+        // ==========================================
+        public const string DraftsTitle = "Drafts.Title";
+        public const string DraftsNewBtn = "Drafts.NewBtn";
+        public const string DraftsOpenBtn = "Drafts.OpenBtn";
+        public const string DraftsDeleteBtn = "Drafts.DeleteBtn";
+        public const string DraftsSyncServerBtn = "Drafts.SyncServerBtn";
+        public const string DraftsFilterAll = "Drafts.FilterAll";
+        public const string DraftsFilterAgent = "Drafts.FilterAgent";
+        public const string DraftsFilterLocal = "Drafts.FilterLocal";
+        public const string DraftsFilterServer = "Drafts.FilterServer";
+        public const string DraftsBadgeAgent = "Drafts.BadgeAgent";
+        public const string DraftsBadgeLocal = "Drafts.BadgeLocal";
+        public const string DraftsBadgeServer = "Drafts.BadgeServer";
+        public const string DraftsSyncedTag = "Drafts.SyncedTag";
+        public const string DraftsEmptyHint = "Drafts.EmptyHint";
+        public const string DraftsDeleteConfirm = "Drafts.DeleteConfirm";
+        public const string SendDraftSavedMsg = "Send.DraftSavedMsg";
+
+        // ==========================================
+        // 11. Agent / kmail Settings & Activity Logs
+        // ==========================================
+        public const string SettingsSecAgent = "Settings.SecAgent";
+        public const string SettingsAgentEnableKmail = "Settings.AgentEnableKmail";
+        public const string SettingsAgentStatusNotInstalled = "Settings.AgentStatusNotInstalled";
+        public const string SettingsAgentStatusInstalled = "Settings.AgentStatusInstalled";
+        public const string SettingsAgentStatusUpdatePending = "Settings.AgentStatusUpdatePending";
+        public const string SettingsAgentBtnInstallCli = "Settings.AgentBtnInstallCli";
+        public const string SettingsAgentBtnUpdateCli = "Settings.AgentBtnUpdateCli";
+        public const string SettingsAgentBtnAddToPath = "Settings.AgentBtnAddToPath";
+        public const string SettingsAgentBtnRemoveFromPath = "Settings.AgentBtnRemoveFromPath";
+        public const string SettingsAgentBtnRemoveCli = "Settings.AgentBtnRemoveCli";
+        public const string SettingsAgentAddPathConfirm = "Settings.AgentAddPathConfirm";
+        public const string SettingsAgentRemovePathConfirm = "Settings.AgentRemovePathConfirm";
+        public const string SettingsAgentRemoveCliConfirm = "Settings.AgentRemoveCliConfirm";
+        public const string SettingsAgentPathConfirmTitle = "Settings.AgentPathConfirmTitle";
+        public const string SettingsAgentRemoveCliConfirmTitle = "Settings.AgentRemoveCliConfirmTitle";
+        public const string SettingsAgentBtnCopyMcp = "Settings.AgentBtnCopyMcp";
+        public const string SettingsAgentMcpCopied = "Settings.AgentMcpCopied";
+        public const string SettingsAgentSyncDrafts = "Settings.AgentSyncDrafts";
+        public const string SettingsAgentAllowIncomingAtt = "Settings.AgentAllowIncomingAtt";
+        public const string SettingsAgentMaxAttSizeMb = "Settings.AgentMaxAttSizeMb";
+        public const string SettingsAgentAccountsHeader = "Settings.AgentAccountsHeader";
+        public const string SettingsAgentColAccount = "Settings.AgentColAccount";
+        public const string SettingsAgentColReadDraft = "Settings.AgentColReadDraft";
+        public const string SettingsAgentColSendV2 = "Settings.AgentColSendV2";
+        public const string SettingsAgentSendModeHeader = "Settings.AgentSendModeHeader";
+        public const string SettingsAgentModeDraftsOnly = "Settings.AgentModeDraftsOnly";
+        public const string SettingsAgentModePromptOnSend = "Settings.AgentModePromptOnSend";
+        public const string SettingsAgentModeTrustedAuto = "Settings.AgentModeTrustedAuto";
+        public const string SettingsAgentV2Note = "Settings.AgentV2Note";
+        public const string SettingsAgentAllowlistHeader = "Settings.AgentAllowlistHeader";
+        public const string SettingsAgentUnrestrictedAuto = "Settings.AgentUnrestrictedAuto";
+        public const string SettingsAgentOutboundAttHeader = "Settings.AgentOutboundAttHeader";
+        public const string SettingsAgentAllowedFolders = "Settings.AgentAllowedFolders";
+        public const string SettingsAgentRateLimitsHeader = "Settings.AgentRateLimitsHeader";
+        public const string LogsTabLive = "Logs.TabLive";
+        public const string LogsTabAgentActivity = "Logs.TabAgentActivity";
+        public const string LogsBtnRefreshActivity = "Logs.BtnRefreshActivity";
+        public const string LogsBtnClearActivity = "Logs.BtnClearActivity";
+        public const string LogsAgentEmpty = "Logs.AgentEmpty";
+
+        // ==========================================
+        // 12. V2 Send Approval Popup & Pause Controls
+        // ==========================================
+        public const string ApprovalPopupTitle = "Approval.PopupTitle";
+        public const string ApprovalBtnApprove = "Approval.BtnApprove";
+        public const string ApprovalBtnEditInApp = "Approval.BtnEditInApp";
+        public const string ApprovalBtnReject = "Approval.BtnReject";
+        public const string ApprovalBtnRejectAllPause = "Approval.BtnRejectAllPause";
+        public const string ApprovalCountdownFormat = "Approval.CountdownFormat";
+        public const string ApprovalQueueBadge = "Approval.QueueBadge";
+        public const string ApprovalExternalAttWarning = "Approval.ExternalAttWarning";
+        public const string ApprovalExternalAttCheck = "Approval.ExternalAttCheck";
+        public const string ApprovalScrollHint = "Approval.ScrollHint";
+        public const string SettingsAgentPausedBanner = "Settings.AgentPausedBanner";
+        public const string SettingsAgentBtnResume = "Settings.AgentBtnResume";
     }
 }

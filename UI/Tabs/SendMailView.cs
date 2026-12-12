@@ -19,18 +19,22 @@ namespace KerkenezMail.UI.Tabs
         public event EventHandler? BackToInboxRequested;
         public event EventHandler? PopOutRequested;
         public event EventHandler? EmailSentSuccessfully;
+        public event EventHandler? DraftSaved;
 
-        public bool HasDraft => !string.IsNullOrWhiteSpace(_txtTo?.Text) || !string.IsNullOrWhiteSpace(_txtSubject?.Text) || !string.IsNullOrWhiteSpace(_txtBodyMarkdown?.Text) || (_attachments != null && _attachments.Count > 0) || _isReply;
+        public bool HasDraft => !string.IsNullOrWhiteSpace(_txtTo?.Text) || !string.IsNullOrWhiteSpace(_txtSubject?.Text) || !string.IsNullOrWhiteSpace(_txtBodyMarkdown?.Text) || (_attachments != null && _attachments.Count > 0) || _isReply || _activeDraftId != null;
         public bool IsReply => _isReply;
 
         private readonly ConfigService _configService;
         private readonly SmtpService _smtpService;
+        private readonly DraftService _draftService;
+        private readonly AgentSettingsService _agentSettingsService;
 
         // UI Controls - Header Bar
         private Button _btnBack = null!;
         private Label _lblTitle = null!;
         private Label _lblThreadBadge = null!;
         private Button _btnPopOut = null!;
+        private Button _btnSaveDraft = null!;
         private Button _btnDiscard = null!;
         private Button _btnSend = null!;
 
@@ -63,6 +67,12 @@ namespace KerkenezMail.UI.Tabs
         private TextBox _txtPlaintextPreview = null!;
         private WebBrowser _wbHtmlPreview = null!;
         private Panel _pnlEditorContainer = null!;
+        private Panel _pnlMarkdownWrapper = null!;
+        private Panel _pnlPlaintextWrapper = null!;
+
+        private const int EM_SETMARGINS = 0x00D3;
+        private const int EC_LEFTMARGIN = 0x0001;
+        private const int EC_RIGHTMARGIN = 0x0002;
 
         // UI Controls - Attachments
         private Panel _pnlDropZone = null!;
@@ -84,11 +94,25 @@ namespace KerkenezMail.UI.Tabs
         private bool _isSending = false;
         private bool _isDragActive = false;
         private int _currentViewMode = 0; // 0 = Markdown, 1 = Plaintext Preview, 2 = HTML Preview
+        private string? _activeDraftId = null;
+        private DraftOrigin _activeDraftOrigin = DraftOrigin.User;
+        private bool _activeDraftSyncedToServer = false;
+        private uint? _activeDraftServerUid = null;
+        private uint? _activeDraftServerUidValidity = null;
 
-        public SendMailView(ConfigService configService, SmtpService? smtpService = null)
+        public SendMailView(
+            ConfigService configService,
+            SmtpService? smtpService = null,
+            DraftService? draftService = null,
+            AgentSettingsService? agentSettingsService = null)
         {
             _configService = configService;
             _smtpService = smtpService ?? new SmtpService();
+            _agentSettingsService = agentSettingsService ?? new AgentSettingsService();
+            _draftService = draftService ?? new DraftService(
+                new MailDatabaseService(ConfigService.MailDatabaseFilePath, new MailDbKeyVaultService(ConfigService.MailDbKeyFilePath)),
+                new ImapService(),
+                _agentSettingsService);
 
             this.DoubleBuffered = true;
             this.Dock = DockStyle.Fill;
@@ -202,6 +226,21 @@ namespace KerkenezMail.UI.Tabs
             };
             _btnDiscard.Click += OnDiscardClick;
 
+            _btnSaveDraft = new Button
+            {
+                Text = "💾 " + Lang.T(StringKeys.SendBtnSaveDraft),
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size((int)(96 * scale), (int)(34 * scale)),
+                Height = (int)(34 * scale),
+                Padding = new Padding((int)(8 * scale), (int)(4 * scale), (int)(8 * scale), (int)(4 * scale)),
+                Margin = new Padding((int)(6 * scale), 0, 0, 0),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand
+            };
+            _btnSaveDraft.Click += async (s, e) => await OnSaveDraftClickAsync();
+
             _btnPopOut = new Button
             {
                 Text = "↗ " + Lang.T(StringKeys.SendPopOut),
@@ -217,6 +256,7 @@ namespace KerkenezMail.UI.Tabs
             _btnPopOut.Click += (s, e) => PopOutRequested?.Invoke(this, EventArgs.Empty);
 
             rightActions.Controls.Add(_btnSend);
+            rightActions.Controls.Add(_btnSaveDraft);
             rightActions.Controls.Add(_btnDiscard);
             rightActions.Controls.Add(_btnPopOut);
 
@@ -548,6 +588,18 @@ namespace KerkenezMail.UI.Tabs
                 BackColor = Color.White
             };
 
+            // Markdown editor wrapper (provides DPI-scaled left/top breathing room for both placeholder and typed text)
+            _pnlMarkdownWrapper = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.White,
+                Padding = new Padding((int)(16 * scale), (int)(10 * scale), 0, (int)(6 * scale)),
+                AllowDrop = true
+            };
+            _pnlMarkdownWrapper.DragEnter += OnDropZoneDragEnter;
+            _pnlMarkdownWrapper.DragDrop += OnDropZoneDragDrop;
+            _pnlMarkdownWrapper.Click += (s, e) => _txtBodyMarkdown.Focus();
+
             // Markdown editor
             _txtBodyMarkdown = new TextBox
             {
@@ -556,13 +608,23 @@ namespace KerkenezMail.UI.Tabs
                 ScrollBars = ScrollBars.Vertical,
                 Font = new Font("Segoe UI", 10F),
                 BorderStyle = BorderStyle.None,
-                Padding = new Padding(12),
+                BackColor = Color.White,
                 AcceptsTab = true,
                 PlaceholderText = Lang.T(StringKeys.SendBodyPlaceholder)
             };
             _txtBodyMarkdown.AllowDrop = true;
             _txtBodyMarkdown.DragEnter += OnDropZoneDragEnter;
             _txtBodyMarkdown.DragDrop += OnDropZoneDragDrop;
+            _pnlMarkdownWrapper.Controls.Add(_txtBodyMarkdown);
+
+            // Plaintext preview wrapper
+            _pnlPlaintextWrapper = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.FromArgb(252, 252, 252),
+                Padding = new Padding((int)(16 * scale), (int)(10 * scale), 0, (int)(6 * scale)),
+                Visible = false
+            };
 
             // Plaintext preview
             _txtPlaintextPreview = new TextBox
@@ -574,8 +636,9 @@ namespace KerkenezMail.UI.Tabs
                 Font = new Font("Consolas", 10F),
                 BorderStyle = BorderStyle.None,
                 BackColor = Color.FromArgb(252, 252, 252),
-                Visible = false
+                Visible = true
             };
+            _pnlPlaintextWrapper.Controls.Add(_txtPlaintextPreview);
 
             // HTML preview
             _wbHtmlPreview = new WebBrowser
@@ -584,9 +647,19 @@ namespace KerkenezMail.UI.Tabs
                 Visible = false
             };
 
-            _pnlEditorContainer.Controls.Add(_txtBodyMarkdown);
-            _pnlEditorContainer.Controls.Add(_txtPlaintextPreview);
+            _pnlEditorContainer.Controls.Add(_pnlMarkdownWrapper);
+            _pnlEditorContainer.Controls.Add(_pnlPlaintextWrapper);
             _pnlEditorContainer.Controls.Add(_wbHtmlPreview);
+
+            // Apply Win32 EDIT margins: right margin keeps wrapped text off the scrollbar; left margin gives single-line inputs subtle breathing room
+            int rightEditorMargin = Math.Max(1, (int)(12 * scale));
+            int leftInputMargin = Math.Max(1, (int)(4 * scale));
+            ApplyTextBoxMargins(_txtBodyMarkdown, leftPx: null, rightPx: rightEditorMargin);
+            ApplyTextBoxMargins(_txtPlaintextPreview, leftPx: null, rightPx: rightEditorMargin);
+            ApplyTextBoxMargins(_txtTo, leftPx: leftInputMargin, rightPx: null);
+            ApplyTextBoxMargins(_txtCc, leftPx: leftInputMargin, rightPx: null);
+            ApplyTextBoxMargins(_txtBcc, leftPx: leftInputMargin, rightPx: null);
+            ApplyTextBoxMargins(_txtSubject, leftPx: leftInputMargin, rightPx: null);
 
             // Assemble main layout
             this.Controls.Add(_pnlEditorContainer);
@@ -635,12 +708,34 @@ namespace KerkenezMail.UI.Tabs
             return btn;
         }
 
+        private static void ApplyTextBoxMargins(TextBox tb, int? leftPx, int? rightPx)
+        {
+            void Apply()
+            {
+                if (!tb.IsHandleCreated) return;
+                if (leftPx.HasValue)
+                {
+                    NativeMethods.SendMessage(tb.Handle, EM_SETMARGINS, (IntPtr)EC_LEFTMARGIN, (IntPtr)(leftPx.Value & 0xFFFF));
+                }
+                if (rightPx.HasValue)
+                {
+                    NativeMethods.SendMessage(tb.Handle, EM_SETMARGINS, (IntPtr)EC_RIGHTMARGIN, (IntPtr)((rightPx.Value & 0xFFFF) << 16));
+                }
+            }
+
+            tb.HandleCreated += (s, e) => Apply();
+            if (tb.IsHandleCreated)
+            {
+                Apply();
+            }
+        }
+
         private void UpdateViewMode(int mode)
         {
             _currentViewMode = mode;
 
-            _txtBodyMarkdown.Visible = (mode == 0);
-            _txtPlaintextPreview.Visible = (mode == 1);
+            _pnlMarkdownWrapper.Visible = (mode == 0);
+            _pnlPlaintextWrapper.Visible = (mode == 1);
             _wbHtmlPreview.Visible = (mode == 2);
 
             _btnViewMarkdown.Font = new Font("Segoe UI", 8.5F, mode == 0 ? FontStyle.Bold : FontStyle.Regular);
@@ -701,6 +796,11 @@ namespace KerkenezMail.UI.Tabs
             _inReplyToId = null;
             _referencesList.Clear();
             _attachments.Clear();
+            _activeDraftId = null;
+            _activeDraftOrigin = DraftOrigin.User;
+            _activeDraftSyncedToServer = false;
+            _activeDraftServerUid = null;
+            _activeDraftServerUidValidity = null;
 
             _lblTitle.Text = "✉ Compose New Email";
             _lblThreadBadge.Visible = false;
@@ -734,6 +834,11 @@ namespace KerkenezMail.UI.Tabs
         {
             _isReply = true;
             _inReplyToId = originalEmail.MessageId;
+            _activeDraftId = null;
+            _activeDraftOrigin = DraftOrigin.User;
+            _activeDraftSyncedToServer = false;
+            _activeDraftServerUid = null;
+            _activeDraftServerUidValidity = null;
 
             _referencesList.Clear();
             if (originalEmail.References != null && originalEmail.References.Count > 0)
@@ -804,6 +909,73 @@ namespace KerkenezMail.UI.Tabs
             _attachments.Clear();
             UpdateAttachmentsList();
             UpdateViewMode(0);
+            _txtBodyMarkdown.Focus();
+        }
+
+        public void LoadDraft(MailDraft draft)
+        {
+            if (draft == null) return;
+
+            _isReply = draft.IsReply || !string.IsNullOrWhiteSpace(draft.InReplyTo);
+            _inReplyToId = draft.InReplyTo;
+            _referencesList.Clear();
+            if (draft.References != null) _referencesList.AddRange(draft.References);
+
+            _activeDraftOrigin = draft.Origin;
+            _activeDraftSyncedToServer = draft.IsSyncedToServer;
+            _activeDraftServerUid = draft.ServerUid;
+            _activeDraftServerUidValidity = draft.ServerUidValidity;
+            _activeDraftId = draft.Origin == DraftOrigin.Server ? null : draft.Id;
+
+            _lblTitle.Text = _isReply
+                ? $"↩ {Lang.T(StringKeys.InboxBtnReply)}: {draft.Subject}"
+                : $"📝 {draft.Subject}";
+            _lblThreadBadge.Visible = _isReply;
+            _pnlThreadInfo.Visible = _isReply && (!string.IsNullOrWhiteSpace(_inReplyToId) || _referencesList.Count > 0);
+            if (_pnlThreadInfo.Visible)
+            {
+                _lblThreadDetails.Text = $"Threading: In-Reply-To: {_inReplyToId ?? "(none)"} • References: {_referencesList.Count} header(s)";
+            }
+
+            _txtTo.Text = draft.To ?? string.Empty;
+            _txtCc.Text = draft.Cc ?? string.Empty;
+            _txtBcc.Text = draft.Bcc ?? string.Empty;
+            _pnlCcRow.Visible = !string.IsNullOrWhiteSpace(_txtCc.Text);
+            _pnlBccRow.Visible = !string.IsNullOrWhiteSpace(_txtBcc.Text);
+            _txtSubject.Text = draft.Subject ?? string.Empty;
+            _txtBodyMarkdown.Text = draft.BodyMarkdown ?? string.Empty;
+
+            if (_cboFormatMode.Items.Count >= 2)
+            {
+                _cboFormatMode.SelectedIndex = draft.SendAsPlaintextOnly ? 1 : 0;
+            }
+
+            RefreshAccountsList();
+            for (int i = 0; i < _cboFrom.Items.Count; i++)
+            {
+                if (_cboFrom.Items[i] is EmailAccount acc &&
+                    (string.Equals(acc.Id, draft.AccountId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(acc.Email, draft.AccountEmail, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _cboFrom.SelectedIndex = i;
+                    break;
+                }
+            }
+
+            _attachments.Clear();
+            if (draft.AttachmentPaths != null && draft.AttachmentPaths.Count > 0)
+            {
+                var existingFiles = draft.AttachmentPaths.Where(File.Exists).ToArray();
+                if (existingFiles.Length > 0)
+                {
+                    AddAttachmentFiles(existingFiles);
+                }
+            }
+            UpdateAttachmentsList();
+            UpdateViewMode(0);
+            _lblStatusText.Text = draft.Origin == DraftOrigin.Agent
+                ? "Loaded agent-created draft for review."
+                : "Loaded saved draft.";
             _txtBodyMarkdown.Focus();
         }
 
@@ -1133,6 +1305,17 @@ namespace KerkenezMail.UI.Tabs
 
                 if (success)
                 {
+                    if (!string.IsNullOrWhiteSpace(_activeDraftId))
+                    {
+                        try { await _draftService.DeleteDraftAsync(_activeDraftId, account); } catch { }
+                        _activeDraftId = null;
+                    }
+                    else if (_activeDraftOrigin == DraftOrigin.Server && _activeDraftServerUid.HasValue)
+                    {
+                        try { await _draftService.DeleteServerOnlyDraftAsync(account, _activeDraftServerUid.Value); } catch { }
+                        _activeDraftServerUid = null;
+                    }
+
                     _lblStatusText.Text = "✓ " + msg;
                     MessageBox.Show(this, msg, Lang.T(StringKeys.SendSentTitle), MessageBoxButtons.OK, MessageBoxIcon.Information);
                     EmailSentSuccessfully?.Invoke(this, EventArgs.Empty);
@@ -1152,10 +1335,68 @@ namespace KerkenezMail.UI.Tabs
             }
         }
 
+        private async Task OnSaveDraftClickAsync()
+        {
+            if (_isSending) return;
+            if (_cboFrom.SelectedItem is not EmailAccount account)
+            {
+                MessageBox.Show(this, Lang.T(StringKeys.SendMissingAccount), Lang.T(StringKeys.SendMissingAccountTitle), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            _btnSaveDraft.Enabled = false;
+            try
+            {
+                var draft = new MailDraft
+                {
+                    Id = _activeDraftId ?? Guid.NewGuid().ToString("N"),
+                    AccountId = account.Id,
+                    AccountName = account.Name,
+                    AccountEmail = account.Email,
+                    Origin = _activeDraftId != null && _activeDraftOrigin == DraftOrigin.Agent ? DraftOrigin.Agent : DraftOrigin.User,
+                    CreatedBy = _activeDraftId != null && _activeDraftOrigin == DraftOrigin.Agent ? "kmail-reviewed" : "ui",
+                    To = _txtTo.Text.Trim(),
+                    Cc = _txtCc.Text.Trim(),
+                    Bcc = _txtBcc.Text.Trim(),
+                    Subject = _txtSubject.Text.Trim(),
+                    BodyMarkdown = _txtBodyMarkdown.Text,
+                    InReplyTo = _inReplyToId,
+                    References = new List<string>(_referencesList),
+                    AttachmentPaths = _attachments.Select(a => a.FilePath).ToList(),
+                    IsReply = _isReply,
+                    SendAsPlaintextOnly = _cboFormatMode.SelectedIndex == 1,
+                    IsSyncedToServer = _activeDraftSyncedToServer,
+                    ServerUid = _activeDraftServerUid,
+                    ServerUidValidity = _activeDraftServerUidValidity
+                };
+
+                var (ok, _, msg) = await _draftService.SaveDraftAsync(draft, account, syncToServerIfEnabled: true);
+                if (ok)
+                {
+                    _activeDraftId = draft.Id;
+                    _activeDraftOrigin = draft.Origin;
+                    _activeDraftSyncedToServer = draft.IsSyncedToServer;
+                    _activeDraftServerUid = draft.ServerUid;
+                    _activeDraftServerUidValidity = draft.ServerUidValidity;
+                    _lblStatusText.Text = "✓ " + Lang.T(StringKeys.SendDraftSavedMsg) + " (" + msg + ")";
+                    DraftSaved?.Invoke(this, EventArgs.Empty);
+                }
+            }
+            catch (Exception ex)
+            {
+                _lblStatusText.Text = "✗ Draft save error: " + ex.Message;
+            }
+            finally
+            {
+                if (!_btnSaveDraft.IsDisposed) _btnSaveDraft.Enabled = true;
+            }
+        }
+
         private void SetSendingState(bool sending)
         {
             _isSending = sending;
             _btnSend.Enabled = !sending;
+            _btnSaveDraft.Enabled = !sending;
             _btnDiscard.Enabled = !sending;
             _btnBack.Enabled = !sending;
             _progBar.Visible = sending;
@@ -1193,6 +1434,7 @@ namespace KerkenezMail.UI.Tabs
             if (_lblTitle != null) _lblTitle.Text = _isReply ? ("↩ " + Lang.T(StringKeys.InboxBtnReply)) : ("✉ " + Lang.T(StringKeys.SendTitle));
             if (_lblThreadBadge != null) _lblThreadBadge.Text = "🔗 " + Lang.T(StringKeys.SendThreadedReply);
             if (_btnSend != null) _btnSend.Text = "🚀  " + Lang.T(StringKeys.SendBtnSend);
+            if (_btnSaveDraft != null) _btnSaveDraft.Text = "💾 " + Lang.T(StringKeys.SendBtnSaveDraft);
             if (_btnDiscard != null) _btnDiscard.Text = "🗑 " + Lang.T(StringKeys.SendBtnDiscard);
             if (_btnPopOut != null) _btnPopOut.Text = "↗ " + Lang.T(StringKeys.SendPopOut);
 

@@ -13,7 +13,13 @@ namespace KerkenezMail.UI
     {
         public SendMailView MailView { get; }
 
-        public SendMailForm(ConfigService configService, SmtpService? smtpService = null, EmailItem? replyEmail = null, EmailAccount? senderAccount = null)
+        public SendMailForm(
+            ConfigService configService,
+            SmtpService? smtpService = null,
+            EmailItem? replyEmail = null,
+            EmailAccount? senderAccount = null,
+            DraftService? draftService = null,
+            AgentSettingsService? agentSettingsService = null)
         {
             this.Text = replyEmail != null ? $"{Lang.T(StringKeys.InboxBtnReply)}: {replyEmail.Subject}" : Lang.T(StringKeys.SendTitle);
             this.Size = new Size(820, 640);
@@ -30,7 +36,7 @@ namespace KerkenezMail.UI
             }
             catch { }
 
-            MailView = new SendMailView(configService, smtpService)
+            MailView = new SendMailView(configService, smtpService, draftService, agentSettingsService)
             {
                 Dock = DockStyle.Fill
             };

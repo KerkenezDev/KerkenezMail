@@ -22,9 +22,12 @@ namespace KerkenezMail.Services
 
         private readonly ConfigService _configService;
         private readonly TrayDaemonService _daemonService;
+        private readonly object _trayLock = new object();
         private System.Threading.Timer? _idleTrimTimer;
         private EventWaitHandle? _exitEvent;
         private RegisteredWaitHandle? _registeredWait;
+        private EventWaitHandle? _unreadSyncEvent;
+        private RegisteredWaitHandle? _unreadSyncWait;
         private IntPtr _hWnd = IntPtr.Zero;
         private NativeMethods.WndProcDelegate? _wndProcDelegate;
         private NativeMethods.NOTIFYICONDATA _nid;
@@ -47,6 +50,7 @@ namespace KerkenezMail.Services
             InitializeMessageWindow();
             InitializeTrayIcon();
             InitializeExitEventHandler();
+            InitializeUnreadSyncEventHandler();
 
             _daemonService.UnreadStatusUpdated += OnUnreadStatusUpdated;
             _daemonService.NewUnreadEmailsDiscovered += OnNewUnreadEmailsDiscovered;
@@ -88,6 +92,30 @@ namespace KerkenezMail.Services
             }
         }
 
+        private void InitializeUnreadSyncEventHandler()
+        {
+            try
+            {
+                _unreadSyncEvent = new EventWaitHandle(false, EventResetMode.AutoReset, MailDatabaseService.TrayUnreadSyncEventName);
+                _unreadSyncWait = ThreadPool.RegisterWaitForSingleObject(
+                    _unreadSyncEvent,
+                    (state, timedOut) =>
+                    {
+                        if (!timedOut && !_isDisposed)
+                        {
+                            _ = _daemonService.SyncPendingAndRefreshUnreadBadgeFromDbAsync();
+                        }
+                    },
+                    null,
+                    -1,
+                    false);
+            }
+            catch
+            {
+                // Fallback
+            }
+        }
+
         private void InitializeMessageWindow()
         {
             string className = "KerkenezMail_TrayMsgHost_" + Guid.NewGuid().ToString("N");
@@ -117,18 +145,21 @@ namespace KerkenezMail.Services
 
         private void InitializeTrayIcon()
         {
-            _nid = new NativeMethods.NOTIFYICONDATA
+            lock (_trayLock)
             {
-                cbSize = (uint)Marshal.SizeOf(typeof(NativeMethods.NOTIFYICONDATA)),
-                hWnd = _hWnd,
-                uID = TRAY_ICON_ID,
-                uFlags = NativeMethods.NIF_MESSAGE | NativeMethods.NIF_ICON | NativeMethods.NIF_TIP,
-                uCallbackMessage = NativeMethods.WM_TRAYICON,
-                hIcon = TrayIconHelper.GetNormalIcon().Handle,
-                szTip = "Kerkenez Mail"
-            };
+                _nid = new NativeMethods.NOTIFYICONDATA
+                {
+                    cbSize = (uint)Marshal.SizeOf(typeof(NativeMethods.NOTIFYICONDATA)),
+                    hWnd = _hWnd,
+                    uID = TRAY_ICON_ID,
+                    uFlags = NativeMethods.NIF_MESSAGE | NativeMethods.NIF_ICON | NativeMethods.NIF_TIP,
+                    uCallbackMessage = NativeMethods.WM_TRAYICON,
+                    hIcon = TrayIconHelper.GetNormalIcon().Handle,
+                    szTip = "Kerkenez Mail"
+                };
 
-            NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_ADD, ref _nid);
+                NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_ADD, ref _nid);
+            }
         }
 
         private IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
@@ -207,9 +238,12 @@ namespace KerkenezMail.Services
             }
             else if (cmd == CMD_CHECK_NOW)
             {
-                _nid.szTip = "Kerkenez Mail - Checking...";
-                _nid.uFlags = NativeMethods.NIF_TIP;
-                NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_MODIFY, ref _nid);
+                lock (_trayLock)
+                {
+                    _nid.szTip = "Kerkenez Mail - Checking...";
+                    _nid.uFlags = NativeMethods.NIF_TIP;
+                    NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_MODIFY, ref _nid);
+                }
 
                 _ = _daemonService.TriggerCheckNowAsync();
             }
@@ -229,19 +263,24 @@ namespace KerkenezMail.Services
         {
             try
             {
-                _nid.uFlags = NativeMethods.NIF_ICON | NativeMethods.NIF_TIP;
-                _nid.hIcon = unreadCount > 0 
-                    ? TrayIconHelper.GetUnreadIcon().Handle 
-                    : TrayIconHelper.GetNormalIcon().Handle;
+                lock (_trayLock)
+                {
+                    if (_isDisposed || _hWnd == IntPtr.Zero) return;
 
-                string tip = unreadCount > 0 
-                    ? $"Kerkenez Mail: {unreadCount} unread" 
-                    : "Kerkenez Mail: 0 unread";
+                    _nid.uFlags = NativeMethods.NIF_ICON | NativeMethods.NIF_TIP;
+                    _nid.hIcon = unreadCount > 0 
+                        ? TrayIconHelper.GetUnreadIcon().Handle 
+                        : TrayIconHelper.GetNormalIcon().Handle;
 
-                if (tip.Length > 120) tip = tip.Substring(0, 117) + "...";
-                _nid.szTip = tip;
+                    string tip = unreadCount > 0 
+                        ? $"Kerkenez Mail: {unreadCount} unread" 
+                        : "Kerkenez Mail: 0 unread";
 
-                NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_MODIFY, ref _nid);
+                    if (tip.Length > 120) tip = tip.Substring(0, 117) + "...";
+                    _nid.szTip = tip;
+
+                    NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_MODIFY, ref _nid);
+                }
             }
             catch
             {
@@ -279,11 +318,15 @@ namespace KerkenezMail.Services
 
                 NotificationService.ShowNotification(title, message, fallbackAction: () =>
                 {
-                    _nid.uFlags = NativeMethods.NIF_INFO;
-                    _nid.szInfoTitle = title;
-                    _nid.szInfo = message;
-                    _nid.dwInfoFlags = NativeMethods.NIIF_INFO;
-                    NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_MODIFY, ref _nid);
+                    lock (_trayLock)
+                    {
+                        if (_isDisposed || _hWnd == IntPtr.Zero) return;
+                        _nid.uFlags = NativeMethods.NIF_INFO;
+                        _nid.szInfoTitle = title;
+                        _nid.szInfo = message;
+                        _nid.dwInfoFlags = NativeMethods.NIIF_INFO;
+                        NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_MODIFY, ref _nid);
+                    }
                 });
             }
             catch
@@ -327,14 +370,22 @@ namespace KerkenezMail.Services
 
             try
             {
-                _nid.uFlags = 0;
-                NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_DELETE, ref _nid);
-
-                if (_hWnd != IntPtr.Zero)
+                lock (_trayLock)
                 {
-                    NativeMethods.DestroyWindow(_hWnd);
-                    _hWnd = IntPtr.Zero;
+                    _nid.uFlags = 0;
+                    NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_DELETE, ref _nid);
+
+                    if (_hWnd != IntPtr.Zero)
+                    {
+                        NativeMethods.DestroyWindow(_hWnd);
+                        _hWnd = IntPtr.Zero;
+                    }
                 }
+
+                _unreadSyncWait?.Unregister(null);
+                _unreadSyncWait = null;
+                _unreadSyncEvent?.Dispose();
+                _unreadSyncEvent = null;
 
                 _registeredWait?.Unregister(null);
                 _registeredWait = null;

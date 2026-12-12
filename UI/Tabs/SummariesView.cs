@@ -64,6 +64,13 @@ namespace KerkenezMail.UI.Tabs
         private System.Threading.Timer? _debounceTriageTimer;
         private readonly List<Task> _inFlightTasks = new List<Task>();
 
+        // Read-Status Sync State & Debouncing
+        private bool _isProgrammaticSelection;
+        private readonly object _readMarkLock = new object();
+        private readonly Dictionary<(string AccountId, MailFolderType Folder, uint Uid), EmailItem> _pendingReadMarks = new();
+        private System.Threading.Timer? _readMarkDebounceTimer;
+        private const int ReadMarkGraceMs = 3000;
+
         // Controls
         private Panel _topPanel = null!;
         private Button _btnRefresh = null!;
@@ -678,6 +685,7 @@ namespace KerkenezMail.UI.Tabs
             SetupListViewColumns();
             _lvEmails.ItemSelectionChanged += OnEmailItemSelectionChanged;
             _lvEmails.SelectedIndexChanged += OnEmailSelected;
+            _lvEmails.MouseClick += OnEmailListUserInteract;
 
             _inboxCellToolTip = new ToolTip
             {
@@ -1045,6 +1053,15 @@ namespace KerkenezMail.UI.Tabs
                 }
             }
 
+            if (_mailDb != null && _mailDb.HasPendingReadMarks())
+            {
+                try
+                {
+                    await PendingReadMarkService.FlushPendingReadMarksAsync(_configService, _mailDb, _imapService, _logger);
+                }
+                catch { }
+            }
+
             await FetchAndAutoSummarizeAsync(MailFolderType.Inbox, skipInitialDbLoad: true);
         }
 
@@ -1293,7 +1310,7 @@ namespace KerkenezMail.UI.Tabs
 
             if (_lvEmails.Items.Count > 0)
             {
-                _lvEmails.Items[0].Selected = true;
+                SelectListViewItemProgrammatically(_lvEmails.Items[0]);
             }
             else
             {
@@ -1684,7 +1701,7 @@ namespace KerkenezMail.UI.Tabs
 
                                             if (_lvEmails.SelectedItems.Count == 0 && _lvEmails.Items.Count > 0)
                                             {
-                                                _lvEmails.Items[0].Selected = true;
+                                                SelectListViewItemProgrammatically(_lvEmails.Items[0]);
                                             }
                                         }
                                     }));
@@ -2184,7 +2201,7 @@ namespace KerkenezMail.UI.Tabs
 
             if (_lvEmails.Items.Count > 0)
             {
-                _lvEmails.Items[0].Selected = true;
+                SelectListViewItemProgrammatically(_lvEmails.Items[0]);
             }
             else
             {
@@ -2239,6 +2256,11 @@ namespace KerkenezMail.UI.Tabs
             if (email == null) return;
 
             DisplayEmail(email);
+
+            if (!_isProgrammaticSelection)
+            {
+                QueueSelectedUnreadEmailsIfAfterReadMode();
+            }
 
             // If this email is already summarizing in the background, do not start a duplicate task
             if (email.Status == SummaryState.Summarizing)
@@ -2794,7 +2816,7 @@ namespace KerkenezMail.UI.Tabs
             {
                 if (_lvEmails.SelectedItems.Count == 0)
                 {
-                    _lvEmails.Items[0].Selected = true;
+                    SelectListViewItemProgrammatically(_lvEmails.Items[0]);
                 }
                 else
                 {
@@ -2821,6 +2843,10 @@ namespace KerkenezMail.UI.Tabs
                     }
                 }
                 _logger.Report($"[*] [DB] Removed {selected.Count} email(s) from [{sourceFolder.GetDisplayName()}] cache.");
+                if (sourceFolder == MailFolderType.Inbox && selected.Any(em => !em.IsRead))
+                {
+                    MailDatabaseService.SignalTrayUnreadSync();
+                }
                 if (sourceFolder != MailFolderType.Trash)
                 {
                     _folderFetchedOnce[MailFolderType.Trash] = false;
@@ -2898,7 +2924,7 @@ namespace KerkenezMail.UI.Tabs
             {
                 if (_lvEmails.SelectedItems.Count == 0)
                 {
-                    _lvEmails.Items[0].Selected = true;
+                    SelectListViewItemProgrammatically(_lvEmails.Items[0]);
                 }
                 else
                 {
@@ -3039,6 +3065,149 @@ namespace KerkenezMail.UI.Tabs
                     _folderFetchedOnce[MailFolderType.Inbox] = false;
                 }
             }
+
+            if (items.Any(i => i.SourceFolder == MailFolderType.Inbox || i.Action == TriageActionType.MoveToInbox))
+            {
+                MailDatabaseService.SignalTrayUnreadSync();
+            }
+        }
+
+        private void SelectListViewItemProgrammatically(ListViewItem item)
+        {
+            _isProgrammaticSelection = true;
+            try
+            {
+                item.Selected = true;
+            }
+            finally
+            {
+                _isProgrammaticSelection = false;
+            }
+        }
+
+        private void OnEmailListUserInteract(object? sender, MouseEventArgs e)
+        {
+            if (_lvEmails.SelectedItems.Count > 0)
+            {
+                QueueSelectedUnreadEmailsIfAfterReadMode();
+            }
+        }
+
+        private void QueueSelectedUnreadEmailsIfAfterReadMode()
+        {
+            if (_configService.Settings.GetEffectiveReadSyncMode() != ReadStatusSyncMode.AfterReadInApp)
+            {
+                return;
+            }
+
+            var unreadSelected = GetSelectedEmailItems()
+                .Where(em => !em.IsRead && em.UniqueId > 0)
+                .ToList();
+            if (unreadSelected.Count == 0) return;
+
+            bool useDb = _mailDb != null && _configService.Settings.EnableMailDatabase;
+            var queuedByAccountFolder = new Dictionary<(string AccountId, MailFolderType Folder), List<uint>>();
+
+            foreach (var email in unreadSelected)
+            {
+                string accId = ResolveAccountId(email);
+                if (string.IsNullOrWhiteSpace(accId)) continue;
+
+                email.IsRead = true;
+                UpdateListViewItemForEmail(email);
+
+                var key = (accId, email.Folder);
+                if (!queuedByAccountFolder.TryGetValue(key, out var list))
+                {
+                    list = new List<uint>();
+                    queuedByAccountFolder[key] = list;
+                }
+                list.Add(email.UniqueId);
+
+                lock (_readMarkLock)
+                {
+                    _pendingReadMarks[(accId, email.Folder, email.UniqueId)] = email;
+                }
+            }
+
+            if (queuedByAccountFolder.Count == 0) return;
+
+            if (useDb && _mailDb != null)
+            {
+                foreach (var kv in queuedByAccountFolder)
+                {
+                    _mailDb.UpdateEmailReadStatus(kv.Key.AccountId, kv.Key.Folder, kv.Value, isRead: true);
+                    _mailDb.EnqueuePendingReadMarks(kv.Key.AccountId, kv.Key.Folder, kv.Value, isRead: true);
+                }
+            }
+
+            UpdateHeaderTitle(_lvEmails.Items.Count, _emails.Count(em => em.Folder == _currentFolder && !em.IsRead));
+
+            lock (_readMarkLock)
+            {
+                _readMarkDebounceTimer?.Dispose();
+                _readMarkDebounceTimer = new System.Threading.Timer(_ =>
+                {
+                    var flushTask = FlushPendingReadMarksInternalAsync();
+                    TrackInFlightTask(flushTask);
+                }, null, ReadMarkGraceMs, Timeout.Infinite);
+            }
+        }
+
+        private async Task FlushPendingReadMarksInternalAsync()
+        {
+            List<KeyValuePair<(string AccountId, MailFolderType Folder, uint Uid), EmailItem>> snapshot;
+            lock (_readMarkLock)
+            {
+                _readMarkDebounceTimer?.Dispose();
+                _readMarkDebounceTimer = null;
+                snapshot = _pendingReadMarks.ToList();
+                _pendingReadMarks.Clear();
+            }
+
+            try
+            {
+                if (_mailDb != null && (_configService.Settings.EnableMailDatabase || _mailDb.HasPendingReadMarks()))
+                {
+                    await PendingReadMarkService.FlushPendingReadMarksAsync(_configService, _mailDb, _imapService, _logger);
+                    return;
+                }
+
+                if (snapshot.Count == 0) return;
+
+                var accountsById = _configService.GetAccounts()
+                    .ToDictionary(a => a.Id, StringComparer.OrdinalIgnoreCase);
+
+                bool anySucceeded = false;
+                foreach (var grp in snapshot.GroupBy(kv => (kv.Key.AccountId, kv.Key.Folder)))
+                {
+                    if (!accountsById.TryGetValue(grp.Key.AccountId, out var account) || !account.IsEnabled)
+                    {
+                        continue;
+                    }
+
+                    var uids = grp.Select(x => x.Key.Uid).Distinct().ToList();
+                    var (ok, msg) = await _imapService.SetReadStatusAsync(account, uids, grp.Key.Folder, isRead: true, _logger);
+                    if (ok)
+                    {
+                        anySucceeded = true;
+                        _logger?.Report($"[✓] {account.Name}: Marked {uids.Count} read email(s) as seen on IMAP.");
+                    }
+                    else
+                    {
+                        _logger?.Report($"[!] {account.Name}: Failed to mark read on IMAP ({msg}).");
+                    }
+                }
+
+                if (anySucceeded)
+                {
+                    MailDatabaseService.SignalTrayUnreadSync();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Report($"[!] Read-status sync error: {ex.Message}");
+            }
         }
 
         private void TrackInFlightTask(Task task)
@@ -3064,6 +3233,14 @@ namespace KerkenezMail.UI.Tabs
                 {
                     if (_pendingSingleTriage.Count > 0) return true;
                 }
+                lock (_readMarkLock)
+                {
+                    if (_pendingReadMarks.Count > 0) return true;
+                }
+                if (_mailDb != null && _mailDb.HasPendingReadMarks())
+                {
+                    return true;
+                }
                 lock (_inFlightTasks)
                 {
                     return _inFlightTasks.Any(t => !t.IsCompleted);
@@ -3086,6 +3263,19 @@ namespace KerkenezMail.UI.Tabs
             {
                 var task = ExecuteImapTriageAsync(itemsToFlush);
                 TrackInFlightTask(task);
+            }
+
+            bool hasReadMarksToFlush;
+            lock (_readMarkLock)
+            {
+                _readMarkDebounceTimer?.Dispose();
+                _readMarkDebounceTimer = null;
+                hasReadMarksToFlush = _pendingReadMarks.Count > 0;
+            }
+            if (hasReadMarksToFlush || (_mailDb != null && _mailDb.HasPendingReadMarks()))
+            {
+                var readTask = FlushPendingReadMarksInternalAsync();
+                TrackInFlightTask(readTask);
             }
 
             List<Task> currentTasks;
@@ -3477,6 +3667,11 @@ namespace KerkenezMail.UI.Tabs
                 {
                     _debounceTriageTimer?.Dispose();
                     _debounceTriageTimer = null;
+                }
+                lock (_readMarkLock)
+                {
+                    _readMarkDebounceTimer?.Dispose();
+                    _readMarkDebounceTimer = null;
                 }
                 _inboxHoverTimer?.Stop();
                 _inboxHoverTimer?.Dispose();

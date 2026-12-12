@@ -29,12 +29,19 @@ jobs:
 
       - name: Compile Single-File Executable
         run: |
-          dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish
+          dotnet publish KerkenezMail.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish
 
       - name: Package Release ZIP
         shell: pwsh
         run: |
           Compress-Archive -Path ./publish/KerkenezMail.exe -DestinationPath ./publish/KerkenezMail.zip -Force
+
+      - name: Compile Standalone kmail CLI & Checksum
+        shell: pwsh
+        run: |
+          dotnet publish kmail/kmail.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish-cli
+          $hash = (Get-FileHash ./publish-cli/kmail.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path ./publish-cli/kmail.exe.sha256 -Value "$hash  kmail.exe" -NoNewline -Encoding utf8NoBOM
 
       - name: Determine Prerelease Status
         id: check_pre
@@ -52,6 +59,8 @@ jobs:
           files: |
             ./publish/KerkenezMail.zip
             ./publish/KerkenezMail.exe
+            ./publish-cli/kmail.exe
+            ./publish-cli/kmail.exe.sha256
           name: Release ${{ steps.check_pre.outputs.release_tag }}
           draft: false
           prerelease: ${{ steps.check_pre.outputs.is_prerelease == 'true' }}

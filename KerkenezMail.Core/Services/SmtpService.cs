@@ -57,68 +57,10 @@ namespace KerkenezMail.Services
             }
 
             var account = draft.FromAccount;
-            var message = new MimeMessage();
 
             try
             {
-                // 1. Sender
-                message.From.Add(new MailboxAddress(account.Name, account.Email));
-
-                // 2. Recipients
-                AddRecipients(message.To, draft.To);
-                if (!string.IsNullOrWhiteSpace(draft.Cc)) AddRecipients(message.Cc, draft.Cc);
-                if (!string.IsNullOrWhiteSpace(draft.Bcc)) AddRecipients(message.Bcc, draft.Bcc);
-
-                // 3. Subject & Date
-                message.Subject = draft.Subject ?? string.Empty;
-                message.Date = DateTimeOffset.Now;
-
-                // 4. RFC 5322 Threading Headers (In-Reply-To & References)
-                if (!string.IsNullOrWhiteSpace(draft.InReplyTo))
-                {
-                    string cleanInReplyTo = draft.InReplyTo.Trim();
-                    if (!cleanInReplyTo.StartsWith("<")) cleanInReplyTo = "<" + cleanInReplyTo;
-                    if (!cleanInReplyTo.EndsWith(">")) cleanInReplyTo = cleanInReplyTo + ">";
-                    message.InReplyTo = cleanInReplyTo;
-                }
-
-                if (draft.References != null && draft.References.Count > 0)
-                {
-                    foreach (var refId in draft.References)
-                    {
-                        if (string.IsNullOrWhiteSpace(refId)) continue;
-                        string cleanRef = refId.Trim();
-                        if (!cleanRef.StartsWith("<")) cleanRef = "<" + cleanRef;
-                        if (!cleanRef.EndsWith(">")) cleanRef = cleanRef + ">";
-                        message.References.Add(cleanRef);
-                    }
-                }
-
-                // 5. Body & Markdown Conversion
-                var bodyBuilder = new BodyBuilder();
-                string plainText = MarkdownEmailConverter.ConvertToPlainText(draft.BodyMarkdown);
-                bodyBuilder.TextBody = plainText;
-
-                if (!draft.SendAsPlaintextOnly)
-                {
-                    string html = MarkdownEmailConverter.ConvertToHtml(draft.BodyMarkdown);
-                    bodyBuilder.HtmlBody = html;
-                }
-
-                // 6. Attachments (Drag & Drop Base64 Encoder)
-                if (draft.Attachments != null && draft.Attachments.Count > 0)
-                {
-                    foreach (var att in draft.Attachments)
-                    {
-                        if (File.Exists(att.FilePath))
-                        {
-                            logger?.Report($"[*] Encoding attachment: {att.FileName} ({att.FormattedSize})...");
-                            bodyBuilder.Attachments.Add(att.FilePath);
-                        }
-                    }
-                }
-
-                message.Body = bodyBuilder.ToMessageBody();
+                MimeMessage message = BuildMimeMessage(draft, logger);
 
                 // 7. Single-Shot SMTP Send (No persistent sockets or idle ports)
                 using (var smtp = new SmtpClient())
@@ -164,7 +106,66 @@ namespace KerkenezMail.Services
             }
         }
 
-        private static void AddRecipients(InternetAddressList targetList, string addresses)
+        internal static MimeMessage BuildMimeMessage(SendMailDraft draft, IProgress<string>? logger = null)
+        {
+            var account = draft.FromAccount!;
+            var message = new MimeMessage();
+
+            message.From.Add(new MailboxAddress(account.Name, account.Email));
+            if (!string.IsNullOrWhiteSpace(draft.To)) AddRecipients(message.To, draft.To);
+            if (!string.IsNullOrWhiteSpace(draft.Cc)) AddRecipients(message.Cc, draft.Cc);
+            if (!string.IsNullOrWhiteSpace(draft.Bcc)) AddRecipients(message.Bcc, draft.Bcc);
+
+            message.Subject = draft.Subject ?? string.Empty;
+            message.Date = DateTimeOffset.Now;
+
+            if (!string.IsNullOrWhiteSpace(draft.InReplyTo))
+            {
+                string cleanInReplyTo = draft.InReplyTo.Trim();
+                if (!cleanInReplyTo.StartsWith("<")) cleanInReplyTo = "<" + cleanInReplyTo;
+                if (!cleanInReplyTo.EndsWith(">")) cleanInReplyTo = cleanInReplyTo + ">";
+                message.InReplyTo = cleanInReplyTo;
+            }
+
+            if (draft.References != null && draft.References.Count > 0)
+            {
+                foreach (var refId in draft.References)
+                {
+                    if (string.IsNullOrWhiteSpace(refId)) continue;
+                    string cleanRef = refId.Trim();
+                    if (!cleanRef.StartsWith("<")) cleanRef = "<" + cleanRef;
+                    if (!cleanRef.EndsWith(">")) cleanRef = cleanRef + ">";
+                    message.References.Add(cleanRef);
+                }
+            }
+
+            var bodyBuilder = new BodyBuilder();
+            string plainText = MarkdownEmailConverter.ConvertToPlainText(draft.BodyMarkdown);
+            bodyBuilder.TextBody = plainText;
+
+            if (!draft.SendAsPlaintextOnly)
+            {
+                string html = MarkdownEmailConverter.ConvertToHtml(draft.BodyMarkdown);
+                bodyBuilder.HtmlBody = html;
+            }
+
+            if (draft.Attachments != null && draft.Attachments.Count > 0)
+            {
+                foreach (var att in draft.Attachments)
+                {
+                    if (File.Exists(att.FilePath))
+                    {
+                        logger?.Report($"[*] Encoding attachment: {att.FileName} ({att.FormattedSize})...");
+                        bodyBuilder.Attachments.Add(att.FilePath);
+                    }
+                }
+            }
+
+            message.Body = bodyBuilder.ToMessageBody();
+            return message;
+        }
+
+        internal static void AddRecipients(InternetAddressList targetList, string addresses)
         {
             var parts = addresses.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (var part in parts)
