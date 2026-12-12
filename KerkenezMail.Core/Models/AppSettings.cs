@@ -7,6 +7,13 @@ using KerkenezMail.Services;
 
 namespace KerkenezMail.Models
 {
+    public enum ReadStatusSyncMode
+    {
+        Never = 0,
+        DuringFetch = 1,
+        AfterReadInApp = 2
+    }
+
     public class AppSettings
     {
         public List<string> AccountIds { get; set; } = new List<string>();
@@ -104,6 +111,22 @@ namespace KerkenezMail.Models
         public int MaxEmailsPerAccount { get; set; } = 15;
         public bool OnlyUnread { get; set; } = false; // Fetch all inbox emails by default
         public bool MarkAsSeen { get; set; } = false;
+        public ReadStatusSyncMode? ReadSyncMode { get; set; } = null;
+
+        public ReadStatusSyncMode GetEffectiveReadSyncMode()
+        {
+            if (ReadSyncMode.HasValue && Enum.IsDefined(typeof(ReadStatusSyncMode), ReadSyncMode.Value))
+            {
+                return ReadSyncMode.Value;
+            }
+            return MarkAsSeen ? ReadStatusSyncMode.DuringFetch : ReadStatusSyncMode.Never;
+        }
+
+        public void SetReadSyncMode(ReadStatusSyncMode mode)
+        {
+            ReadSyncMode = mode;
+            MarkAsSeen = (mode == ReadStatusSyncMode.DuringFetch);
+        }
 
         // Send Email Options
         public bool SaveSentEmailsToImap { get; set; } = true;

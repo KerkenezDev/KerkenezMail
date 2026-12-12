@@ -12,6 +12,14 @@ using KerkenezMail.Models;
 
 namespace KerkenezMail.Services
 {
+    public sealed record PendingReadMark(
+        string AccountId,
+        MailFolderType Folder,
+        uint Uid,
+        bool TargetIsRead,
+        long QueuedUtcMs,
+        int Attempts);
+
     /// <summary>
     /// Encrypted, multi-process-safe local SQLite mail database shared by the UI and background Tray Daemon.
     /// Designed for strict lazy loading: constructing this class performs zero disk I/O and zero SQLite initialization.
@@ -20,7 +28,8 @@ namespace KerkenezMail.Services
     public sealed class MailDatabaseService
     {
         public const string ExternalChangeEventName = @"Local\KerkenezMail_MailDb_ChangedEvent";
-        private const int CurrentSchemaVersion = 3;
+        public const string TrayUnreadSyncEventName = @"Global\KerkenezMail_TrayDaemon_UnreadSyncEvent";
+        private const int CurrentSchemaVersion = 4;
         private const int RotationBatchSize = 50;
         private const int MaxAgentActivityRows = 2000;
         private const int MaxSendRequestHistoryRows = 1000;
@@ -76,6 +85,21 @@ namespace KerkenezMail.Services
             try
             {
                 if (EventWaitHandle.TryOpenExisting(ExternalChangeEventName, out var evt))
+                {
+                    using (evt)
+                    {
+                        evt.Set();
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static void SignalTrayUnreadSync()
+        {
+            try
+            {
+                if (EventWaitHandle.TryOpenExisting(TrayUnreadSyncEventName, out var evt))
                 {
                     using (evt)
                     {
@@ -299,6 +323,34 @@ CREATE INDEX IF NOT EXISTS idx_send_requests_key_id
 
 INSERT OR REPLACE INTO db_meta(key, value) VALUES('schema_version', '3');
 PRAGMA user_version = 3;";
+                        cmd.ExecuteNonQuery();
+                    }
+                    tx.Commit();
+                    userVersion = 3;
+                }
+
+                if (userVersion < 4)
+                {
+                    using var tx = conn.BeginTransaction();
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.Transaction = tx;
+                        cmd.CommandText = @"
+CREATE TABLE IF NOT EXISTS pending_read_marks (
+    account_id     TEXT NOT NULL,
+    folder         INTEGER NOT NULL,
+    uid            INTEGER NOT NULL,
+    target_is_read INTEGER NOT NULL DEFAULT 1,
+    queued_utc     INTEGER NOT NULL,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(account_id, folder, uid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_read_marks_queued
+    ON pending_read_marks(queued_utc ASC);
+
+INSERT OR REPLACE INTO db_meta(key, value) VALUES('schema_version', '4');
+PRAGMA user_version = 4;";
                         cmd.ExecuteNonQuery();
                     }
                     tx.Commit();
@@ -1134,6 +1186,7 @@ WHERE account_id = @acc AND folder = @folder AND uid = @uid;";
                 using var conn = OpenConnection();
                 using var tx = conn.BeginTransaction();
                 DeleteUidsInternal(conn, tx, accountId, folder, uidList);
+                RecalculateFolderUnreadCountInternal(conn, tx, accountId, folder);
                 tx.Commit();
             });
         }
@@ -1191,6 +1244,14 @@ WHERE account_id = @acc AND folder = @folder AND uid = @uid;";
                         cmd2.CommandText = "DELETE FROM folder_sync_state WHERE account_id = @acc;";
                         cmd2.Parameters.AddWithValue("@acc", accountId);
                         cmd2.ExecuteNonQuery();
+                    }
+
+                    using (var cmd3 = conn.CreateCommand())
+                    {
+                        cmd3.Transaction = tx;
+                        cmd3.CommandText = "DELETE FROM pending_read_marks WHERE account_id = @acc;";
+                        cmd3.Parameters.AddWithValue("@acc", accountId);
+                        cmd3.ExecuteNonQuery();
                     }
 
                     tx.Commit();
@@ -2427,6 +2488,224 @@ WHERE account_id = @acc AND folder = @folder AND uid = @uid;";
                 {
                     pUid.Value = (long)uid;
                     cmd.ExecuteNonQuery();
+                }
+
+                RecalculateFolderUnreadCountInternal(conn, tx, accountId, folder);
+
+                tx.Commit();
+            });
+        }
+
+        private static void RecalculateFolderUnreadCountInternal(
+            SqliteConnection conn,
+            SqliteTransaction tx,
+            string accountId,
+            MailFolderType folder)
+        {
+            int unreadCount;
+            using (var countCmd = conn.CreateCommand())
+            {
+                countCmd.Transaction = tx;
+                countCmd.CommandText = @"
+SELECT COUNT(*)
+FROM emails
+WHERE account_id = @acc AND folder = @folder AND is_read = 0;";
+                countCmd.Parameters.AddWithValue("@acc", accountId);
+                countCmd.Parameters.AddWithValue("@folder", (int)folder);
+                unreadCount = Convert.ToInt32(countCmd.ExecuteScalar() ?? 0);
+            }
+
+            using (var updStateCmd = conn.CreateCommand())
+            {
+                updStateCmd.Transaction = tx;
+                updStateCmd.CommandText = @"
+UPDATE folder_sync_state
+SET unread_count = @cnt
+WHERE account_id = @acc AND folder = @folder;";
+                updStateCmd.Parameters.AddWithValue("@cnt", unreadCount);
+                updStateCmd.Parameters.AddWithValue("@acc", accountId);
+                updStateCmd.Parameters.AddWithValue("@folder", (int)folder);
+                updStateCmd.ExecuteNonQuery();
+            }
+        }
+
+        public int GetTotalUnreadInboxCount(IEnumerable<string> enabledAccountIds)
+        {
+            if (enabledAccountIds == null || !File.Exists(_dbFilePath)) return 0;
+            var ids = enabledAccountIds
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (ids.Count == 0) return 0;
+
+            return ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                var paramNames = new List<string>(ids.Count);
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    string p = $"@a{i}";
+                    paramNames.Add(p);
+                    cmd.Parameters.AddWithValue(p, ids[i]);
+                }
+                cmd.Parameters.AddWithValue("@folder", (int)MailFolderType.Inbox);
+                cmd.CommandText = $@"
+SELECT COUNT(*)
+FROM emails
+WHERE folder = @folder AND is_read = 0 AND account_id IN ({string.Join(", ", paramNames)});";
+                return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
+            });
+        }
+
+        public void EnqueuePendingReadMarks(string accountId, MailFolderType folder, IEnumerable<uint> uids, bool isRead)
+        {
+            if (string.IsNullOrWhiteSpace(accountId) || uids == null) return;
+            var uidList = uids.Where(u => u > 0).Distinct().ToList();
+            if (uidList.Count == 0) return;
+
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var tx = conn.BeginTransaction();
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
+INSERT INTO pending_read_marks(account_id, folder, uid, target_is_read, queued_utc, attempts)
+VALUES(@acc, @folder, @uid, @is_read, @queued_utc, 0)
+ON CONFLICT(account_id, folder, uid) DO UPDATE SET
+    target_is_read = excluded.target_is_read,
+    queued_utc     = excluded.queued_utc,
+    attempts       = 0;";
+                cmd.Parameters.AddWithValue("@acc", accountId);
+                cmd.Parameters.AddWithValue("@folder", (int)folder);
+                cmd.Parameters.AddWithValue("@is_read", isRead ? 1 : 0);
+                cmd.Parameters.AddWithValue("@queued_utc", nowMs);
+                var pUid = cmd.Parameters.Add("@uid", SqliteType.Integer);
+
+                foreach (uint uid in uidList)
+                {
+                    pUid.Value = (long)uid;
+                    cmd.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+            });
+        }
+
+        public bool HasPendingReadMarks()
+        {
+            if (!File.Exists(_dbFilePath)) return false;
+
+            return ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT 1 FROM pending_read_marks LIMIT 1;";
+                object? res = cmd.ExecuteScalar();
+                return res != null && res != DBNull.Value;
+            });
+        }
+
+        public List<PendingReadMark> GetPendingReadMarks()
+        {
+            var results = new List<PendingReadMark>();
+            if (!File.Exists(_dbFilePath)) return results;
+
+            return ExecuteWithRetry(() =>
+            {
+                results.Clear();
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+SELECT account_id, folder, uid, target_is_read, queued_utc, attempts
+FROM pending_read_marks
+ORDER BY queued_utc ASC;";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    results.Add(new PendingReadMark(
+                        AccountId: reader.GetString(0),
+                        Folder: (MailFolderType)reader.GetInt32(1),
+                        Uid: unchecked((uint)reader.GetInt64(2)),
+                        TargetIsRead: reader.GetInt32(3) != 0,
+                        QueuedUtcMs: reader.GetInt64(4),
+                        Attempts: reader.GetInt32(5)));
+                }
+                return results;
+            });
+        }
+
+        public void RemovePendingReadMarks(string accountId, MailFolderType folder, IEnumerable<uint> uids)
+        {
+            if (string.IsNullOrWhiteSpace(accountId) || uids == null || !File.Exists(_dbFilePath)) return;
+            var uidList = uids.Where(u => u > 0).Distinct().ToList();
+            if (uidList.Count == 0) return;
+
+            ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var tx = conn.BeginTransaction();
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
+DELETE FROM pending_read_marks
+WHERE account_id = @acc AND folder = @folder AND uid = @uid;";
+                cmd.Parameters.AddWithValue("@acc", accountId);
+                cmd.Parameters.AddWithValue("@folder", (int)folder);
+                var pUid = cmd.Parameters.Add("@uid", SqliteType.Integer);
+
+                foreach (uint uid in uidList)
+                {
+                    pUid.Value = (long)uid;
+                    cmd.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+            });
+        }
+
+        public void IncrementPendingReadMarkAttempts(string accountId, MailFolderType folder, IEnumerable<uint> uids, int maxAttempts = 5)
+        {
+            if (string.IsNullOrWhiteSpace(accountId) || uids == null || !File.Exists(_dbFilePath)) return;
+            var uidList = uids.Where(u => u > 0).Distinct().ToList();
+            if (uidList.Count == 0) return;
+
+            int effectiveMax = Math.Max(1, maxAttempts);
+            ExecuteWithRetry(() =>
+            {
+                using var conn = OpenConnection();
+                using var tx = conn.BeginTransaction();
+
+                using (var updCmd = conn.CreateCommand())
+                {
+                    updCmd.Transaction = tx;
+                    updCmd.CommandText = @"
+UPDATE pending_read_marks
+SET attempts = attempts + 1
+WHERE account_id = @acc AND folder = @folder AND uid = @uid;";
+                    updCmd.Parameters.AddWithValue("@acc", accountId);
+                    updCmd.Parameters.AddWithValue("@folder", (int)folder);
+                    var pUid = updCmd.Parameters.Add("@uid", SqliteType.Integer);
+
+                    foreach (uint uid in uidList)
+                    {
+                        pUid.Value = (long)uid;
+                        updCmd.ExecuteNonQuery();
+                    }
+                }
+
+                using (var pruneCmd = conn.CreateCommand())
+                {
+                    pruneCmd.Transaction = tx;
+                    pruneCmd.CommandText = @"
+DELETE FROM pending_read_marks
+WHERE account_id = @acc AND folder = @folder AND attempts >= @max;";
+                    pruneCmd.Parameters.AddWithValue("@acc", accountId);
+                    pruneCmd.Parameters.AddWithValue("@folder", (int)folder);
+                    pruneCmd.Parameters.AddWithValue("@max", effectiveMax);
+                    pruneCmd.ExecuteNonQuery();
                 }
 
                 tx.Commit();

@@ -119,27 +119,6 @@ namespace KerkenezMail.UI
                     });
                 }
 
-                if (_agentSettingsService.Load().KmailEnabled)
-                {
-                    _ = Task.Run(() =>
-                    {
-                        try
-                        {
-                            var status = KmailInstallerService.GetStatus(_agentSettingsService.Load());
-                            if (status.NeedsUpdate || !status.IsOnUserPath)
-                            {
-                                var res = KmailInstallerService.InstallOrUpdate(_agentSettingsService);
-                                _logger.Report(res.Success ? $"[✓] [kmail] {res.Message}" : $"[!] [kmail] {res.Message}");
-                                if (!this.IsDisposed && this.IsHandleCreated)
-                                {
-                                    this.BeginInvoke(new Action(() => _settingsView.RefreshKmailStatus()));
-                                }
-                            }
-                        }
-                        catch { }
-                    });
-                }
-
                 CheckAndOpenPendingDraft();
                 await _summariesView.InitializeFromDatabaseAndSyncAsync();
             };

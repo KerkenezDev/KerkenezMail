@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+using System.Security.Cryptography;
 using System.Threading.Tasks;
 using Microsoft.Data.Sqlite;
 using KerkenezMail.Models;
@@ -31,6 +34,8 @@ namespace KerkenezMail.Tests
                 RunTest("V2 Schema v2 -> v3 migration, Send Queue Key Rotation, Atomic Claim & Expiry", () => TestSchemaV2ToV3AndSendQueueRotation(testRoot));
                 RunTest("V2 Spoof-proof allowlist, two-tier attachments & EvaluateSendRequest matrix", () => TestV2SendPolicyMatrix(testRoot));
                 await RunTestAsync("V2 KmailAgentService.SendEmailAsync, Lock Auto-Reject, GetSendStatus & Pause", () => TestV2AgentSendFlowAsync(testRoot));
+                RunTest("KT-102 SHA-256 manifest parsing, file verification & no embedded kmail.exe", () => TestKmailInstallerVerification(testRoot));
+                RunTest("KT-13 Schema v3 -> v4 migration, pending_read_marks CRUD, unread counts & AppSettings migration", () => TestReadStatusSyncAndSchemaV4(testRoot));
 
                 Console.WriteLine();
                 Console.WriteLine($"Tests completed: {_passed} passed, {_failed} failed.");
@@ -600,6 +605,200 @@ PRAGMA user_version = 2;";
             {
                 WorkstationLockDetector.OverrideForTests = null;
             }
+        }
+
+        private static void TestKmailInstallerVerification(string root)
+        {
+            string sampleExe = Path.Combine(root, "kmail_sample.exe");
+            byte[] payload = System.Text.Encoding.UTF8.GetBytes("kerkenz-cli-test-payload");
+            File.WriteAllBytes(sampleExe, payload);
+            string expectedHex = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+
+            Assert(KmailInstallerService.ParseExpectedSha256($"{expectedHex}  kmail.exe") == expectedHex, "Standard two-space sha256 manifest failed.");
+            Assert(KmailInstallerService.ParseExpectedSha256($"{expectedHex.ToUpperInvariant()} *kmail.exe") == expectedHex, "Binary-mode asterisk sha256 manifest failed.");
+            Assert(KmailInstallerService.ParseExpectedSha256(expectedHex) == expectedHex, "Bare hex sha256 manifest failed.");
+            Assert(KmailInstallerService.ParseExpectedSha256($"{expectedHex}  other.exe") == null, "Wrong filename must be rejected.");
+            Assert(KmailInstallerService.ParseExpectedSha256("not-a-valid-hash  kmail.exe") == null, "Invalid hex must be rejected.");
+            Assert(KmailInstallerService.ParseExpectedSha256("   ") == null, "Empty manifest must be rejected.");
+
+            Assert(KmailInstallerService.VerifyFileSha256(sampleExe, expectedHex), "VerifyFileSha256 failed on valid file.");
+            Assert(KmailInstallerService.VerifyFileSha256(sampleExe, expectedHex.ToUpperInvariant()), "VerifyFileSha256 should be case-insensitive.");
+
+            byte[] tampered = (byte[])payload.Clone();
+            tampered[0] ^= 0xFF;
+            File.WriteAllBytes(sampleExe, tampered);
+            Assert(!KmailInstallerService.VerifyFileSha256(sampleExe, expectedHex), "VerifyFileSha256 must fail on tampered file.");
+
+            // Verify KmailInstallerService no longer exposes embedded extraction APIs
+            Assert(typeof(KmailInstallerService).GetField("EmbeddedResourceName") == null, "EmbeddedResourceName must be removed.");
+            Assert(typeof(KmailInstallerService).GetMethod("HasEmbeddedBinary") == null, "HasEmbeddedBinary must be removed.");
+
+            // Verify compiled KerkenezMail.dll does not embed KerkenezMail.Embedded.kmail.exe
+            string? repoRoot = FindRepoRoot(AppContext.BaseDirectory);
+            if (repoRoot != null)
+            {
+                string dllPath = Path.Combine(repoRoot, "bin", "Debug", "net10.0-windows10.0.19041.0", "KerkenezMail.dll");
+                if (File.Exists(dllPath))
+                {
+                    using var fs = File.OpenRead(dllPath);
+                    using var pe = new PEReader(fs);
+                    var mr = pe.GetMetadataReader();
+                    foreach (var handle in mr.ManifestResources)
+                    {
+                        string resName = mr.GetString(mr.GetManifestResource(handle).Name);
+                        Assert(!string.Equals(resName, "KerkenezMail.Embedded.kmail.exe", StringComparison.OrdinalIgnoreCase),
+                            "KerkenezMail.dll must not embed KerkenezMail.Embedded.kmail.exe.");
+                    }
+                }
+            }
+        }
+
+        private static string? FindRepoRoot(string startDir)
+        {
+            var dir = new DirectoryInfo(startDir);
+            while (dir != null)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "KerkenezMail.csproj")))
+                {
+                    return dir.FullName;
+                }
+                dir = dir.Parent;
+            }
+            return null;
+        }
+
+        private static void TestReadStatusSyncAndSchemaV4(string root)
+        {
+            // 1. AppSettings ReadStatusSyncMode backward-compatible migration
+            var legacySeen = new AppSettings { MarkAsSeen = true, ReadSyncMode = null };
+            Assert(legacySeen.GetEffectiveReadSyncMode() == ReadStatusSyncMode.DuringFetch,
+                "Legacy MarkAsSeen=true must map to DuringFetch.");
+
+            var legacyUnseen = new AppSettings { MarkAsSeen = false, ReadSyncMode = null };
+            Assert(legacyUnseen.GetEffectiveReadSyncMode() == ReadStatusSyncMode.Never,
+                "Legacy MarkAsSeen=false must map to Never.");
+
+            legacySeen.SetReadSyncMode(ReadStatusSyncMode.AfterReadInApp);
+            Assert(legacySeen.GetEffectiveReadSyncMode() == ReadStatusSyncMode.AfterReadInApp && !legacySeen.MarkAsSeen,
+                "SetReadSyncMode(AfterReadInApp) must clear MarkAsSeen.");
+
+            // 2. Schema v3 -> v4 migration + key rotation preservation
+            string subDir = Path.Combine(root, "db_v3");
+            Directory.CreateDirectory(subDir);
+            string dbPath = Path.Combine(subDir, "mailcache.db");
+            string keyPath = Path.Combine(subDir, "dbkey.dat");
+
+            using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString()))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+CREATE TABLE db_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE emails (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, folder INTEGER NOT NULL,
+    uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL DEFAULT 0, date_utc INTEGER NOT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0, is_archived INTEGER NOT NULL DEFAULT 0,
+    is_mailing_list INTEGER NOT NULL DEFAULT 0, has_newsletter_footer INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NULL, summary_state INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+    has_full_body INTEGER NOT NULL DEFAULT 0, key_id INTEGER NOT NULL, envelope_enc BLOB NOT NULL,
+    body_enc BLOB NULL, cached_utc INTEGER NOT NULL, notified_utc INTEGER NULL,
+    UNIQUE(account_id, folder, uid)
+);
+CREATE TABLE folder_sync_state (
+    account_id TEXT NOT NULL, folder INTEGER NOT NULL, uid_validity INTEGER NOT NULL DEFAULT 0,
+    last_synced_utc INTEGER NOT NULL, unread_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(account_id, folder)
+);
+CREATE TABLE drafts (
+    id TEXT PRIMARY KEY, account_id TEXT NOT NULL, origin INTEGER NOT NULL DEFAULT 0,
+    is_synced_server INTEGER NOT NULL DEFAULT 0, server_uid INTEGER NULL, server_uid_validity INTEGER NULL,
+    created_utc INTEGER NOT NULL, updated_utc INTEGER NOT NULL, key_id INTEGER NOT NULL, payload_enc BLOB NOT NULL
+);
+CREATE TABLE agent_activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_utc INTEGER NOT NULL, source TEXT NOT NULL,
+    action TEXT NOT NULL, account_email TEXT NULL, outcome TEXT NOT NULL, summary TEXT NOT NULL
+);
+CREATE TABLE send_requests (
+    id TEXT PRIMARY KEY, account_id TEXT NOT NULL, source TEXT NOT NULL, status INTEGER NOT NULL,
+    requires_ext_att_approval INTEGER NOT NULL DEFAULT 0, recipient_count INTEGER NOT NULL DEFAULT 0,
+    created_utc INTEGER NOT NULL, expires_utc INTEGER NOT NULL, resolved_utc INTEGER NULL,
+    draft_id TEXT NULL, result_message TEXT NULL, key_id INTEGER NOT NULL, payload_enc BLOB NOT NULL
+);
+INSERT INTO db_meta(key, value) VALUES('schema_version', '3');
+PRAGMA user_version = 3;";
+                cmd.ExecuteNonQuery();
+            }
+
+            var vault = new MailDbKeyVaultService(keyPath);
+            var db = new MailDatabaseService(dbPath, vault);
+            var acc = new EmailAccount { Id = "acc_kt13", Name = "Work", Email = "work@example.com", IsEnabled = true };
+
+            // Insert 2 unread Inbox emails and 1 unread Sent email
+            db.UpsertEmail(new EmailItem
+            {
+                AccountId = acc.Id, AccountName = acc.Name, AccountEmail = acc.Email,
+                Folder = MailFolderType.Inbox, UniqueId = 10, Subject = "Unread 1", Sender = "a@b.com",
+                Date = DateTimeOffset.UtcNow, IsRead = false, CleanBody = "B1", DisplayBody = "B1", RawBody = "B1", IsBodyLoaded = true
+            }, 30);
+            db.UpsertEmail(new EmailItem
+            {
+                AccountId = acc.Id, AccountName = acc.Name, AccountEmail = acc.Email,
+                Folder = MailFolderType.Inbox, UniqueId = 11, Subject = "Unread 2", Sender = "a@b.com",
+                Date = DateTimeOffset.UtcNow, IsRead = false, CleanBody = "B2", DisplayBody = "B2", RawBody = "B2", IsBodyLoaded = true
+            }, 30);
+            db.UpsertEmail(new EmailItem
+            {
+                AccountId = acc.Id, AccountName = acc.Name, AccountEmail = acc.Email,
+                Folder = MailFolderType.Sent, UniqueId = 99, Subject = "Sent 1", Sender = acc.Email,
+                Date = DateTimeOffset.UtcNow, IsRead = false, CleanBody = "S1", DisplayBody = "S1", RawBody = "S1", IsBodyLoaded = true
+            }, 30);
+
+            // Seed folder_sync_state row
+            db.SyncFolderFlagsAndDeletions(acc.Id, MailFolderType.Inbox, 1, null, new Dictionary<uint, bool>(), 2);
+            Assert(db.GetTotalUnreadInboxCount(new[] { acc.Id }) == 2, "Expected 2 unread Inbox emails initially.");
+
+            // Mark UID 10 read -> unread_count in folder_sync_state and GetTotalUnreadInboxCount must both become 1
+            db.UpdateEmailReadStatus(acc.Id, MailFolderType.Inbox, new uint[] { 10 }, isRead: true);
+            Assert(db.GetTotalUnreadInboxCount(new[] { acc.Id }) == 1, "Expected 1 unread Inbox email after marking UID 10 read.");
+
+            using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString()))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT unread_count FROM folder_sync_state WHERE account_id = @acc AND folder = @folder;";
+                cmd.Parameters.AddWithValue("@acc", acc.Id);
+                cmd.Parameters.AddWithValue("@folder", (int)MailFolderType.Inbox);
+                int syncedUnread = Convert.ToInt32(cmd.ExecuteScalar() ?? -1);
+                Assert(syncedUnread == 1, $"Expected folder_sync_state.unread_count == 1, got {syncedUnread}.");
+            }
+
+            // Delete UID 11 -> unread_count and GetTotalUnreadInboxCount must both drop to 0
+            db.DeleteEmails(acc.Id, MailFolderType.Inbox, new uint[] { 11 });
+            Assert(db.GetTotalUnreadInboxCount(new[] { acc.Id }) == 0, "Expected 0 unread Inbox emails after deleting UID 11.");
+
+            // pending_read_marks CRUD + maxAttempts pruning
+            Assert(!db.HasPendingReadMarks(), "pending_read_marks should be empty initially.");
+            db.EnqueuePendingReadMarks(acc.Id, MailFolderType.Inbox, new uint[] { 10, 11 }, isRead: true);
+            Assert(db.HasPendingReadMarks(), "HasPendingReadMarks should be true after enqueue.");
+            var queued = db.GetPendingReadMarks();
+            Assert(queued.Count == 2 && queued.All(x => x.TargetIsRead && x.Attempts == 0), "GetPendingReadMarks mismatch.");
+
+            db.RemovePendingReadMarks(acc.Id, MailFolderType.Inbox, new uint[] { 10 });
+            queued = db.GetPendingReadMarks();
+            Assert(queued.Count == 1 && queued[0].Uid == 11, "RemovePendingReadMarks failed.");
+
+            db.IncrementPendingReadMarkAttempts(acc.Id, MailFolderType.Inbox, new uint[] { 11 }, maxAttempts: 2);
+            queued = db.GetPendingReadMarks();
+            Assert(queued.Count == 1 && queued[0].Attempts == 1, "First IncrementPendingReadMarkAttempts should keep row with attempts=1.");
+
+            db.IncrementPendingReadMarkAttempts(acc.Id, MailFolderType.Inbox, new uint[] { 11 }, maxAttempts: 2);
+            Assert(!db.HasPendingReadMarks(), "Second IncrementPendingReadMarkAttempts at maxAttempts=2 should prune row.");
+
+            // Key rotation continues to work on Schema v4
+            var (rotated, reencrypted) = db.RotateEncryptionKey(force: true, rotationDays: 30);
+            Assert(rotated && reencrypted >= 2, $"Expected key rotation to re-encrypt remaining rows on Schema v4, got {reencrypted}.");
+            Assert(vault.GetMetadataOnly().KeyCount == 1 && vault.GetMetadataOnly().ActiveKeyId == 2,
+                "Old key should be retired after Schema v4 key rotation.");
         }
     }
 }

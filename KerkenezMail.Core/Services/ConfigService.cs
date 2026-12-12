@@ -84,7 +84,7 @@ namespace KerkenezMail.Services
             }
             catch { }
 
-            return "1.2.0";
+            return "1.2.1";
         }
 
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
@@ -229,6 +229,11 @@ namespace KerkenezMail.Services
 
             // 6. Heal Email / System settings
             if (s.MaxEmailsPerAccount <= 0) s.MaxEmailsPerAccount = 15;
+            if (!s.ReadSyncMode.HasValue || !Enum.IsDefined(typeof(ReadStatusSyncMode), s.ReadSyncMode.Value))
+            {
+                s.ReadSyncMode = s.MarkAsSeen ? ReadStatusSyncMode.DuringFetch : ReadStatusSyncMode.Never;
+            }
+            s.MarkAsSeen = (s.ReadSyncMode.Value == ReadStatusSyncMode.DuringFetch);
             if (s.TrayRefreshIntervalMinutes <= 0) s.TrayRefreshIntervalMinutes = 5;
             if (s.MailDbRetentionDays < 0) s.MailDbRetentionDays = 30;
             else if (s.MailDbRetentionDays > 3650) s.MailDbRetentionDays = 3650;

@@ -17,6 +17,7 @@
 
 ## Release and package artifacts
 publish/
+publish-cli/
 source/
 *.zip
 

@@ -78,7 +78,9 @@ namespace KerkenezMail.UI.Tabs
         // Email controls
         private NumericUpDown _numMaxEmails = null!;
         private CheckBox _chkOnlyUnread = null!;
-        private CheckBox _chkMarkAsSeen = null!;
+        private Label _lblReadSyncMode = null!;
+        private ComboBox _cboReadSyncMode = null!;
+        private Label _lblReadSyncDesc = null!;
         private ComboBox _cboMultiSelectPreview = null!;
         private TextBox _txtAttachmentDownloadPath = null!;
 
@@ -213,7 +215,10 @@ namespace KerkenezMail.UI.Tabs
         private CheckBox _chkEnableKmail = null!;
         private Label _lblKmailStatus = null!;
         private Button _btnInstallUpdateKmail = null!;
+        private Button _btnToggleKmailPath = null!;
+        private Button _btnRemoveKmail = null!;
         private Button _btnCopyMcpConfig = null!;
+        private bool _isKmailDownloading = false;
         private CheckBox _chkSyncDraftsToImap = null!;
         private CheckBox _chkAllowSafeIncomingAtt = null!;
         private Label _lblMaxIncomingAttMb = null!;
@@ -1011,13 +1016,36 @@ namespace KerkenezMail.UI.Tabs
                 Font = new Font("Segoe UI", 9F)
             };
 
-            _chkMarkAsSeen = new CheckBox
+            var rowReadSync = new FlowLayoutPanel
             {
-                Text = "Mark emails as read on IMAP server upon fetching (\\Seen flag)",
                 AutoSize = true,
-                Checked = false,
-                Margin = new Padding(0, 0, 0, 6),
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0, 4, 0, 2)
+            };
+            _lblReadSyncMode = new Label { Text = Lang.T(StringKeys.SettingsReadSyncModeLabel), AutoSize = true, Margin = new Padding(0, 4, 8, 0), Font = new Font("Segoe UI", 9F) };
+            _cboReadSyncMode = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 310,
+                Height = 28,
                 Font = new Font("Segoe UI", 9F)
+            };
+            _cboReadSyncMode.Items.Add(Lang.T(StringKeys.SettingsReadSyncModeNever));
+            _cboReadSyncMode.Items.Add(Lang.T(StringKeys.SettingsReadSyncModeDuringFetch));
+            _cboReadSyncMode.Items.Add(Lang.T(StringKeys.SettingsReadSyncModeAfterRead));
+            _cboReadSyncMode.SelectedIndex = 0;
+            rowReadSync.Controls.Add(_lblReadSyncMode);
+            rowReadSync.Controls.Add(_cboReadSyncMode);
+
+            _lblReadSyncDesc = new Label
+            {
+                Text = Lang.T(StringKeys.SettingsReadSyncModeDesc),
+                AutoSize = true,
+                MaximumSize = new Size(ContentW - 36, 0),
+                ForeColor = Color.FromArgb(100, 110, 125),
+                Font = new Font("Segoe UI", 8.25F),
+                Margin = new Padding(0, 0, 0, 6)
             };
 
             var rowPreview = new FlowLayoutPanel
@@ -1044,7 +1072,8 @@ namespace KerkenezMail.UI.Tabs
             pnlEmailCard.Controls.Add(_lblSecEmail);
             pnlEmailCard.Controls.Add(rowMax);
             pnlEmailCard.Controls.Add(_chkOnlyUnread);
-            pnlEmailCard.Controls.Add(_chkMarkAsSeen);
+            pnlEmailCard.Controls.Add(rowReadSync);
+            pnlEmailCard.Controls.Add(_lblReadSyncDesc);
             pnlEmailCard.Controls.Add(rowPreview);
 
             // ==================== 2B. Attachment Downloads Section ====================
@@ -1755,22 +1784,48 @@ namespace KerkenezMail.UI.Tabs
                 Width = ContentW - 28,
                 AutoSize = true,
                 FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false,
+                WrapContents = true,
                 Margin = new Padding(0, 0, 0, 8)
             };
 
             _btnInstallUpdateKmail = new Button
             {
-                Text = "📦  " + Lang.T(StringKeys.SettingsAgentBtnInstallUpdate),
+                Text = "📦  " + Lang.T(StringKeys.SettingsAgentBtnInstallCli),
                 UseMnemonic = false,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Padding = new Padding(12, 5, 12, 5),
-                Margin = new Padding(0, 0, 8, 0),
+                Margin = new Padding(0, 0, 8, 6),
                 FlatStyle = FlatStyle.System,
                 Cursor = Cursors.Hand
             };
             _btnInstallUpdateKmail.Click += OnInstallUpdateKmailClick;
+
+            _btnToggleKmailPath = new Button
+            {
+                Text = "🛤  " + Lang.T(StringKeys.SettingsAgentBtnAddToPath),
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(12, 5, 12, 5),
+                Margin = new Padding(0, 0, 8, 6),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand
+            };
+            _btnToggleKmailPath.Click += OnToggleKmailPathClick;
+
+            _btnRemoveKmail = new Button
+            {
+                Text = "🗑  " + Lang.T(StringKeys.SettingsAgentBtnRemoveCli),
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(12, 5, 12, 5),
+                Margin = new Padding(0, 0, 8, 6),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand
+            };
+            _btnRemoveKmail.Click += OnRemoveKmailClick;
 
             _btnCopyMcpConfig = new Button
             {
@@ -1779,13 +1834,15 @@ namespace KerkenezMail.UI.Tabs
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Padding = new Padding(12, 5, 12, 5),
-                Margin = new Padding(0),
+                Margin = new Padding(0, 0, 8, 6),
                 FlatStyle = FlatStyle.System,
                 Cursor = Cursors.Hand
             };
             _btnCopyMcpConfig.Click += OnCopyMcpConfigClick;
 
             rowKmailActions.Controls.Add(_btnInstallUpdateKmail);
+            rowKmailActions.Controls.Add(_btnToggleKmailPath);
+            rowKmailActions.Controls.Add(_btnRemoveKmail);
             rowKmailActions.Controls.Add(_btnCopyMcpConfig);
 
             _chkSyncDraftsToImap = new CheckBox
@@ -2331,7 +2388,7 @@ namespace KerkenezMail.UI.Tabs
             // Email settings
             _numMaxEmails.Value = Math.Max(_numMaxEmails.Minimum, Math.Min(_numMaxEmails.Maximum, s.MaxEmailsPerAccount));
             _chkOnlyUnread.Checked = s.OnlyUnread;
-            _chkMarkAsSeen.Checked = s.MarkAsSeen;
+            _cboReadSyncMode.SelectedIndex = Math.Clamp((int)s.GetEffectiveReadSyncMode(), 0, 2);
             _cboMultiSelectPreview.SelectedIndex = string.Equals(s.MultiSelectPreview, "FirstSelected", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
             _txtAttachmentDownloadPath.Text = s.GetEffectiveAttachmentDownloadPath();
 
@@ -2482,22 +2539,41 @@ namespace KerkenezMail.UI.Tabs
             }
 
             var info = KmailInstallerService.GetStatus(_agentSettingsService.Load());
-            if (info.IsUpdatePendingLocked)
+            if (!_isKmailDownloading)
             {
-                _lblKmailStatus.ForeColor = Color.DarkOrange;
-                _lblKmailStatus.Text = Lang.T(StringKeys.SettingsAgentStatusUpdatePending);
+                if (info.IsUpdatePendingLocked)
+                {
+                    _lblKmailStatus.ForeColor = Color.DarkOrange;
+                    _lblKmailStatus.Text = Lang.T(StringKeys.SettingsAgentStatusUpdatePending);
+                }
+                else if (info.IsBinaryPresent)
+                {
+                    _lblKmailStatus.ForeColor = info.NeedsUpdate ? Color.DarkOrange : Color.DarkGreen;
+                    string ver = string.IsNullOrWhiteSpace(info.InstalledVersion) ? info.AppVersion : info.InstalledVersion;
+                    string pathStatus = info.IsOnUserPath ? "On User PATH" : "Not on PATH";
+                    _lblKmailStatus.Text = Lang.Format(StringKeys.SettingsAgentStatusInstalled, ver, info.BinaryPath, pathStatus);
+                }
+                else
+                {
+                    _lblKmailStatus.ForeColor = Color.FromArgb(95, 105, 120);
+                    _lblKmailStatus.Text = Lang.T(StringKeys.SettingsAgentStatusNotInstalled);
+                }
             }
-            else if (info.IsBinaryPresent)
+
+            if (_btnInstallUpdateKmail != null)
             {
-                _lblKmailStatus.ForeColor = info.NeedsUpdate ? Color.DarkOrange : Color.DarkGreen;
-                string ver = string.IsNullOrWhiteSpace(info.InstalledVersion) ? info.AppVersion : info.InstalledVersion;
-                string pathStatus = info.IsOnUserPath ? "On User PATH" : "Not on PATH";
-                _lblKmailStatus.Text = Lang.Format(StringKeys.SettingsAgentStatusInstalled, ver, info.BinaryPath, pathStatus);
+                _btnInstallUpdateKmail.Text = "📦  " + Lang.T(info.IsBinaryPresent ? StringKeys.SettingsAgentBtnUpdateCli : StringKeys.SettingsAgentBtnInstallCli);
+                _btnInstallUpdateKmail.Enabled = !_isKmailDownloading;
             }
-            else
+            if (_btnToggleKmailPath != null)
             {
-                _lblKmailStatus.ForeColor = Color.FromArgb(95, 105, 120);
-                _lblKmailStatus.Text = Lang.T(StringKeys.SettingsAgentStatusNotInstalled);
+                _btnToggleKmailPath.Text = "🛤  " + Lang.T(info.IsOnUserPath ? StringKeys.SettingsAgentBtnRemoveFromPath : StringKeys.SettingsAgentBtnAddToPath);
+                _btnToggleKmailPath.Enabled = !_isKmailDownloading && (info.IsBinaryPresent || info.IsOnUserPath);
+            }
+            if (_btnRemoveKmail != null)
+            {
+                _btnRemoveKmail.Text = "🗑  " + Lang.T(StringKeys.SettingsAgentBtnRemoveCli);
+                _btnRemoveKmail.Enabled = !_isKmailDownloading && info.IsBinaryPresent;
             }
 
             if (_pnlAgentPauseBanner != null && _mailDb != null)
@@ -2603,7 +2679,16 @@ namespace KerkenezMail.UI.Tabs
             if (_lblSecEmail != null) _lblSecEmail.Text = Lang.T(StringKeys.SettingsSecEmail);
             if (_lblMaxEmails != null) _lblMaxEmails.Text = Lang.T(StringKeys.SettingsMaxEmails);
             if (_chkOnlyUnread != null) _chkOnlyUnread.Text = Lang.T(StringKeys.SettingsOnlyUnread);
-            if (_chkMarkAsSeen != null) _chkMarkAsSeen.Text = Lang.T(StringKeys.SettingsMarkAsSeen);
+            if (_lblReadSyncMode != null) _lblReadSyncMode.Text = Lang.T(StringKeys.SettingsReadSyncModeLabel);
+            if (_cboReadSyncMode != null && _cboReadSyncMode.Items.Count >= 3)
+            {
+                int prevReadSel = _cboReadSyncMode.SelectedIndex;
+                _cboReadSyncMode.Items[0] = Lang.T(StringKeys.SettingsReadSyncModeNever);
+                _cboReadSyncMode.Items[1] = Lang.T(StringKeys.SettingsReadSyncModeDuringFetch);
+                _cboReadSyncMode.Items[2] = Lang.T(StringKeys.SettingsReadSyncModeAfterRead);
+                _cboReadSyncMode.SelectedIndex = prevReadSel >= 0 ? prevReadSel : 0;
+            }
+            if (_lblReadSyncDesc != null) _lblReadSyncDesc.Text = Lang.T(StringKeys.SettingsReadSyncModeDesc);
             if (_lblPreview != null) _lblPreview.Text = Lang.T(StringKeys.SettingsMultiSelectPreview);
             if (_cboMultiSelectPreview != null && _cboMultiSelectPreview.Items.Count >= 2)
             {
@@ -2685,7 +2770,6 @@ namespace KerkenezMail.UI.Tabs
             // 5B. Agent / kmail
             if (_lblSecAgent != null) _lblSecAgent.Text = Lang.T(StringKeys.SettingsSecAgent);
             if (_chkEnableKmail != null) _chkEnableKmail.Text = Lang.T(StringKeys.SettingsAgentEnableKmail);
-            if (_btnInstallUpdateKmail != null) _btnInstallUpdateKmail.Text = "📦  " + Lang.T(StringKeys.SettingsAgentBtnInstallUpdate);
             if (_btnCopyMcpConfig != null) _btnCopyMcpConfig.Text = "📋  " + Lang.T(StringKeys.SettingsAgentBtnCopyMcp);
             if (_chkSyncDraftsToImap != null) _chkSyncDraftsToImap.Text = Lang.T(StringKeys.SettingsAgentSyncDrafts);
             if (_chkAllowSafeIncomingAtt != null) _chkAllowSafeIncomingAtt.Text = Lang.T(StringKeys.SettingsAgentAllowIncomingAtt);
@@ -3309,7 +3393,7 @@ namespace KerkenezMail.UI.Tabs
             // Email settings
             s.MaxEmailsPerAccount = (int)_numMaxEmails.Value;
             s.OnlyUnread = _chkOnlyUnread.Checked;
-            s.MarkAsSeen = _chkMarkAsSeen.Checked;
+            s.SetReadSyncMode((ReadStatusSyncMode)Math.Clamp(_cboReadSyncMode.SelectedIndex, 0, 2));
             s.MultiSelectPreview = _cboMultiSelectPreview.SelectedIndex == 1 ? "FirstSelected" : "LastSelected";
             s.AttachmentDownloadPath = _txtAttachmentDownloadPath.Text.Trim();
 
@@ -3398,33 +3482,89 @@ namespace KerkenezMail.UI.Tabs
             }
 
             _agentSettingsService.Save(agent);
-
-            if (agent.KmailEnabled)
-            {
-                var status = KmailInstallerService.GetStatus(agent);
-                if (!status.IsBinaryPresent || status.NeedsUpdate || !status.IsOnUserPath)
-                {
-                    var res = KmailInstallerService.InstallOrUpdate(_agentSettingsService);
-                    _logger.Report(res.Success ? $"[✓] [kmail] {res.Message}" : $"[!] [kmail] {res.Message}");
-                }
-            }
-            else if (File.Exists(ConfigService.KmailExePath))
-            {
-                var res = KmailInstallerService.Uninstall(removePathIfEmpty: true);
-                _logger.Report(res.Success ? $"[✓] [kmail] {res.Message}" : $"[!] [kmail] {res.Message}");
-            }
-
             RefreshKmailStatus();
         }
 
-        private void OnInstallUpdateKmailClick(object? sender, EventArgs e)
+        private async void OnInstallUpdateKmailClick(object? sender, EventArgs e)
         {
-            _chkEnableKmail.Checked = true;
-            var agent = _agentSettingsService.Load();
-            agent.KmailEnabled = true;
-            _agentSettingsService.Save(agent);
+            if (_isKmailDownloading) return;
 
-            var res = KmailInstallerService.InstallOrUpdate(_agentSettingsService);
+            _isKmailDownloading = true;
+            RefreshKmailStatus();
+
+            var progress = new Progress<string>(msg =>
+            {
+                if (!this.IsDisposed && _lblKmailStatus != null)
+                {
+                    _lblKmailStatus.ForeColor = Color.FromArgb(0, 102, 204);
+                    _lblKmailStatus.Text = msg;
+                }
+            });
+
+            KmailInstallResult res;
+            try
+            {
+                res = await KmailInstallerService.InstallOrUpdateFromReleaseAsync(_agentSettingsService, progress);
+            }
+            finally
+            {
+                _isKmailDownloading = false;
+                RefreshKmailStatus();
+            }
+
+            _logger.Report(res.Success ? $"[✓] [kmail] {res.Message}" : $"[!] [kmail] {res.Message}");
+
+            MessageBox.Show(
+                this,
+                res.Message,
+                res.Success ? Lang.T(StringKeys.CommonSuccess) : Lang.T(StringKeys.CommonWarning),
+                MessageBoxButtons.OK,
+                res.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        }
+
+        private void OnToggleKmailPathClick(object? sender, EventArgs e)
+        {
+            bool currentlyOnPath = KmailInstallerService.IsBinFolderOnUserPath();
+            string confirmMsg = Lang.Format(
+                currentlyOnPath ? StringKeys.SettingsAgentRemovePathConfirm : StringKeys.SettingsAgentAddPathConfirm,
+                ConfigService.SuiteCliBinFolder);
+
+            var confirm = MessageBox.Show(
+                this,
+                confirmMsg,
+                Lang.T(StringKeys.SettingsAgentPathConfirmTitle),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+
+            if (confirm != DialogResult.Yes) return;
+
+            var res = currentlyOnPath
+                ? KmailInstallerService.RemoveBinFolderFromUserPath()
+                : KmailInstallerService.AddBinFolderToUserPath();
+
+            RefreshKmailStatus();
+            _logger.Report(res.Success ? $"[✓] [kmail] {res.Message}" : $"[!] [kmail] {res.Message}");
+
+            MessageBox.Show(
+                this,
+                res.Message,
+                res.Success ? Lang.T(StringKeys.CommonSuccess) : Lang.T(StringKeys.CommonWarning),
+                MessageBoxButtons.OK,
+                res.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        }
+
+        private void OnRemoveKmailClick(object? sender, EventArgs e)
+        {
+            var confirm = MessageBox.Show(
+                this,
+                Lang.Format(StringKeys.SettingsAgentRemoveCliConfirm, ConfigService.KmailExePath),
+                Lang.T(StringKeys.SettingsAgentRemoveCliConfirmTitle),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+
+            if (confirm != DialogResult.Yes) return;
+
+            var res = KmailInstallerService.Uninstall(removePathIfEmpty: true, agentSettingsService: _agentSettingsService);
             RefreshKmailStatus();
             _logger.Report(res.Success ? $"[✓] [kmail] {res.Message}" : $"[!] [kmail] {res.Message}");
 

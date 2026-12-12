@@ -67,6 +67,12 @@ namespace KerkenezMail.UI.Tabs
         private TextBox _txtPlaintextPreview = null!;
         private WebBrowser _wbHtmlPreview = null!;
         private Panel _pnlEditorContainer = null!;
+        private Panel _pnlMarkdownWrapper = null!;
+        private Panel _pnlPlaintextWrapper = null!;
+
+        private const int EM_SETMARGINS = 0x00D3;
+        private const int EC_LEFTMARGIN = 0x0001;
+        private const int EC_RIGHTMARGIN = 0x0002;
 
         // UI Controls - Attachments
         private Panel _pnlDropZone = null!;
@@ -582,6 +588,18 @@ namespace KerkenezMail.UI.Tabs
                 BackColor = Color.White
             };
 
+            // Markdown editor wrapper (provides DPI-scaled left/top breathing room for both placeholder and typed text)
+            _pnlMarkdownWrapper = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.White,
+                Padding = new Padding((int)(16 * scale), (int)(10 * scale), 0, (int)(6 * scale)),
+                AllowDrop = true
+            };
+            _pnlMarkdownWrapper.DragEnter += OnDropZoneDragEnter;
+            _pnlMarkdownWrapper.DragDrop += OnDropZoneDragDrop;
+            _pnlMarkdownWrapper.Click += (s, e) => _txtBodyMarkdown.Focus();
+
             // Markdown editor
             _txtBodyMarkdown = new TextBox
             {
@@ -590,13 +608,23 @@ namespace KerkenezMail.UI.Tabs
                 ScrollBars = ScrollBars.Vertical,
                 Font = new Font("Segoe UI", 10F),
                 BorderStyle = BorderStyle.None,
-                Padding = new Padding(12),
+                BackColor = Color.White,
                 AcceptsTab = true,
                 PlaceholderText = Lang.T(StringKeys.SendBodyPlaceholder)
             };
             _txtBodyMarkdown.AllowDrop = true;
             _txtBodyMarkdown.DragEnter += OnDropZoneDragEnter;
             _txtBodyMarkdown.DragDrop += OnDropZoneDragDrop;
+            _pnlMarkdownWrapper.Controls.Add(_txtBodyMarkdown);
+
+            // Plaintext preview wrapper
+            _pnlPlaintextWrapper = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.FromArgb(252, 252, 252),
+                Padding = new Padding((int)(16 * scale), (int)(10 * scale), 0, (int)(6 * scale)),
+                Visible = false
+            };
 
             // Plaintext preview
             _txtPlaintextPreview = new TextBox
@@ -608,8 +636,9 @@ namespace KerkenezMail.UI.Tabs
                 Font = new Font("Consolas", 10F),
                 BorderStyle = BorderStyle.None,
                 BackColor = Color.FromArgb(252, 252, 252),
-                Visible = false
+                Visible = true
             };
+            _pnlPlaintextWrapper.Controls.Add(_txtPlaintextPreview);
 
             // HTML preview
             _wbHtmlPreview = new WebBrowser
@@ -618,9 +647,19 @@ namespace KerkenezMail.UI.Tabs
                 Visible = false
             };
 
-            _pnlEditorContainer.Controls.Add(_txtBodyMarkdown);
-            _pnlEditorContainer.Controls.Add(_txtPlaintextPreview);
+            _pnlEditorContainer.Controls.Add(_pnlMarkdownWrapper);
+            _pnlEditorContainer.Controls.Add(_pnlPlaintextWrapper);
             _pnlEditorContainer.Controls.Add(_wbHtmlPreview);
+
+            // Apply Win32 EDIT margins: right margin keeps wrapped text off the scrollbar; left margin gives single-line inputs subtle breathing room
+            int rightEditorMargin = Math.Max(1, (int)(12 * scale));
+            int leftInputMargin = Math.Max(1, (int)(4 * scale));
+            ApplyTextBoxMargins(_txtBodyMarkdown, leftPx: null, rightPx: rightEditorMargin);
+            ApplyTextBoxMargins(_txtPlaintextPreview, leftPx: null, rightPx: rightEditorMargin);
+            ApplyTextBoxMargins(_txtTo, leftPx: leftInputMargin, rightPx: null);
+            ApplyTextBoxMargins(_txtCc, leftPx: leftInputMargin, rightPx: null);
+            ApplyTextBoxMargins(_txtBcc, leftPx: leftInputMargin, rightPx: null);
+            ApplyTextBoxMargins(_txtSubject, leftPx: leftInputMargin, rightPx: null);
 
             // Assemble main layout
             this.Controls.Add(_pnlEditorContainer);
@@ -669,12 +708,34 @@ namespace KerkenezMail.UI.Tabs
             return btn;
         }
 
+        private static void ApplyTextBoxMargins(TextBox tb, int? leftPx, int? rightPx)
+        {
+            void Apply()
+            {
+                if (!tb.IsHandleCreated) return;
+                if (leftPx.HasValue)
+                {
+                    NativeMethods.SendMessage(tb.Handle, EM_SETMARGINS, (IntPtr)EC_LEFTMARGIN, (IntPtr)(leftPx.Value & 0xFFFF));
+                }
+                if (rightPx.HasValue)
+                {
+                    NativeMethods.SendMessage(tb.Handle, EM_SETMARGINS, (IntPtr)EC_RIGHTMARGIN, (IntPtr)((rightPx.Value & 0xFFFF) << 16));
+                }
+            }
+
+            tb.HandleCreated += (s, e) => Apply();
+            if (tb.IsHandleCreated)
+            {
+                Apply();
+            }
+        }
+
         private void UpdateViewMode(int mode)
         {
             _currentViewMode = mode;
 
-            _txtBodyMarkdown.Visible = (mode == 0);
-            _txtPlaintextPreview.Visible = (mode == 1);
+            _pnlMarkdownWrapper.Visible = (mode == 0);
+            _pnlPlaintextWrapper.Visible = (mode == 1);
             _wbHtmlPreview.Visible = (mode == 2);
 
             _btnViewMarkdown.Font = new Font("Segoe UI", 8.5F, mode == 0 ? FontStyle.Bold : FontStyle.Regular);

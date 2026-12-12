@@ -655,6 +655,7 @@ namespace KerkenezMail.Services
             if (ok)
             {
                 MailDatabaseService.SignalExternalChange();
+                MailDatabaseService.SignalTrayUnreadSync();
                 _mailDb.LogAgentActivity(source, $"triage:{normAction}", account!.Email, "allowed", $"{msg} (UIDs: {string.Join(",", uidList)})");
                 return AgentResult<string>.Ok(msg, msg);
             }

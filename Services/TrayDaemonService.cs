@@ -24,6 +24,7 @@ namespace KerkenezMail.Services
     {
         private readonly ConfigService _configService;
         private readonly MailDatabaseService _mailDb;
+        private readonly ImapService _imapService = new ImapService();
         private readonly HashSet<string> _seenUnreadUids = new HashSet<string>();
         private readonly SemaphoreSlim _checkLock = new SemaphoreSlim(1, 1);
         private System.Threading.Timer? _pollTimer;
@@ -88,6 +89,93 @@ namespace KerkenezMail.Services
             await RunCheckAsync();
         }
 
+        public async Task SyncPendingAndRefreshUnreadBadgeFromDbAsync()
+        {
+            await _checkLock.WaitAsync();
+            try
+            {
+                _configService.LoadConfig();
+                var settings = _configService.Settings;
+                var accounts = _configService.GetAccounts().Where(a => a.IsEnabled).ToList();
+
+                if (_mailDb.HasPendingReadMarks())
+                {
+                    await PendingReadMarkService.FlushPendingReadMarksAsync(
+                        _configService,
+                        _mailDb,
+                        _imapService,
+                        null,
+                        _cts?.Token ?? CancellationToken.None);
+                }
+
+                if (accounts.Count == 0)
+                {
+                    CurrentUnreadCount = 0;
+                    _seenUnreadUids.Clear();
+                    UnreadStatusUpdated?.Invoke(0, "No accounts configured or enabled");
+                    return;
+                }
+
+                int totalUnread;
+                if (settings.EnableMailDatabase)
+                {
+                    totalUnread = _mailDb.GetTotalUnreadInboxCount(accounts.Select(a => a.Id));
+                }
+                else
+                {
+                    var ct = _cts?.Token ?? CancellationToken.None;
+                    var counts = await Task.WhenAll(accounts.Select(acc => QueryUnreadCountQuietAsync(acc, ct)));
+                    totalUnread = counts.Sum();
+                }
+
+                CurrentUnreadCount = totalUnread;
+                if (totalUnread == 0)
+                {
+                    _seenUnreadUids.Clear();
+                }
+
+                string status = totalUnread == 0
+                    ? "All caught up (0 unread)"
+                    : $"{totalUnread} unread email{(totalUnread > 1 ? "s" : "")}";
+
+                // Quietly refresh tray icon and tooltip without raising toast notifications
+                UnreadStatusUpdated?.Invoke(totalUnread, status);
+            }
+            catch
+            {
+                // Best-effort quiet badge refresh
+            }
+            finally
+            {
+                _checkLock.Release();
+                MailDatabaseService.ReleaseNativePools();
+                NativeMethods.TrimWorkingSet();
+            }
+        }
+
+        private async Task<int> QueryUnreadCountQuietAsync(EmailAccount account, CancellationToken ct)
+        {
+            using var client = new ImapClient();
+            try
+            {
+                client.Timeout = 10000;
+                var sslOption = account.UseSsl ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.Auto;
+                await client.ConnectAsync(account.Host, account.Port, sslOption, ct);
+                await OutlookOAuthService.AuthenticateMailServiceAsync(client, account, _configService, ct: ct);
+
+                var inbox = client.Inbox;
+                await inbox.OpenAsync(FolderAccess.ReadOnly, ct);
+                var unreadUids = await inbox.SearchAsync(SearchQuery.NotSeen, ct);
+                int count = unreadUids.Count;
+                await client.DisconnectAsync(true, ct);
+                return count;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         public async Task RunCheckAsync()
         {
             if (!await _checkLock.WaitAsync(0)) return; // Prevent concurrent overlap
@@ -98,6 +186,16 @@ namespace KerkenezMail.Services
                 _configService.LoadConfig();
                 var settings = _configService.Settings;
                 var accounts = _configService.GetAccounts().Where(a => a.IsEnabled).ToList();
+
+                if (_mailDb.HasPendingReadMarks())
+                {
+                    await PendingReadMarkService.FlushPendingReadMarksAsync(
+                        _configService,
+                        _mailDb,
+                        _imapService,
+                        null,
+                        _cts?.Token ?? CancellationToken.None);
+                }
 
                 if (accounts.Count == 0)
                 {

@@ -118,6 +118,23 @@ namespace KerkenezMail.Services
                 var summaries = await targetFolder.FetchAsync(targetUids, CreateNoAttachmentFetchRequest(), ct);
                 var summaryByUid = summaries.ToDictionary(s => s.UniqueId);
 
+                bool markAsSeenOnFetch = settings.GetEffectiveReadSyncMode() == ReadStatusSyncMode.DuringFetch;
+                var markedSeenUids = new HashSet<uint>();
+                if (markAsSeenOnFetch && folderType == MailFolderType.Inbox)
+                {
+                    var unreadToMark = targetUids
+                        .Where(u => summaryByUid.TryGetValue(u, out var s) && !(s.Flags.HasValue && s.Flags.Value.HasFlag(MessageFlags.Seen)))
+                        .ToList();
+                    if (unreadToMark.Count > 0)
+                    {
+                        await targetFolder.AddFlagsAsync(unreadToMark, MessageFlags.Seen, true, ct);
+                        foreach (var u in unreadToMark)
+                        {
+                            markedSeenUids.Add(u.Id);
+                        }
+                    }
+                }
+
                 foreach (var uid in targetUids)
                 {
                     if (ct.IsCancellationRequested) break;
@@ -125,7 +142,8 @@ namespace KerkenezMail.Services
                     try
                     {
                         if (!summaryByUid.TryGetValue(uid, out var summary)) continue;
-                        bool isRead = summary.Flags.HasValue && summary.Flags.Value.HasFlag(MessageFlags.Seen);
+                        bool isRead = (summary.Flags.HasValue && summary.Flags.Value.HasFlag(MessageFlags.Seen))
+                            || markedSeenUids.Contains(uid.Id);
 
                         var emailItem = await FetchEmailWithoutAttachmentsAsync(
                             targetFolder,
@@ -140,11 +158,6 @@ namespace KerkenezMail.Services
 
                         // Stream immediately to UI in real-time!
                         onEmailFetched?.Invoke(emailItem);
-
-                        if (settings.MarkAsSeen && !isRead && folderType == MailFolderType.Inbox)
-                        {
-                            await targetFolder.AddFlagsAsync(uid, MessageFlags.Seen, true, ct);
-                        }
                     }
                     catch (Exception ex)
                     {
@@ -153,6 +166,10 @@ namespace KerkenezMail.Services
                 }
 
                 await client.DisconnectAsync(true, ct);
+                if (markedSeenUids.Count > 0)
+                {
+                    MailDatabaseService.SignalTrayUnreadSync();
+                }
                 logger?.Report($"[✓] {account.Name}: Streamed {emails.Count} email(s) successfully.");
             }
             catch (OperationCanceledException)
@@ -449,7 +466,8 @@ namespace KerkenezMail.Services
                     return newlySynced;
                 }
 
-                var folderAccess = (settings.MarkAsSeen && folderType == MailFolderType.Inbox)
+                bool markAsSeenOnFetch = settings.GetEffectiveReadSyncMode() == ReadStatusSyncMode.DuringFetch;
+                var folderAccess = (markAsSeenOnFetch && folderType == MailFolderType.Inbox)
                     ? FolderAccess.ReadWrite
                     : FolderAccess.ReadOnly;
 
@@ -612,25 +630,53 @@ namespace KerkenezMail.Services
 
                             newlySynced.Add(emailItem);
                             onEmailSynced?.Invoke(emailItem);
-
-                            if (settings.MarkAsSeen && !isRead && folderType == MailFolderType.Inbox)
-                            {
-                                await targetFolder.AddFlagsAsync(uid, MessageFlags.Seen, true, ct);
-                                emailItem.IsRead = true;
-                                mailDb.SyncFolderFlagsAndDeletions(
-                                    account.Id,
-                                    folderType,
-                                    uidValidity,
-                                    allServerUids: null,
-                                    readFlagUpdates: new Dictionary<uint, bool> { { uid.Id, true } },
-                                    unreadCount: Math.Max(0, unreadCount - 1),
-                                    markMissingUnreadAsRead: false);
-                            }
                         }
                         catch (Exception ex)
                         {
                             logger?.Report($"[!] Failed to sync message UID {uid}: {ex.Message}");
                         }
+                    }
+                }
+
+                if (markAsSeenOnFetch && folderType == MailFolderType.Inbox)
+                {
+                    var unreadToMarkSet = new HashSet<uint>();
+                    foreach (var item in newlySynced)
+                    {
+                        if (!item.IsRead && item.UniqueId > 0)
+                        {
+                            unreadToMarkSet.Add(item.UniqueId);
+                        }
+                    }
+                    foreach (var uid in targetUids)
+                    {
+                        if (flagDict.TryGetValue(uid.Id, out bool seen) && !seen)
+                        {
+                            unreadToMarkSet.Add(uid.Id);
+                        }
+                    }
+
+                    if (unreadToMarkSet.Count > 0)
+                    {
+                        var unreadUidsToMark = unreadToMarkSet.Select(id => new UniqueId(id)).ToList();
+                        await targetFolder.AddFlagsAsync(unreadUidsToMark, MessageFlags.Seen, true, ct);
+
+                        foreach (var item in newlySynced)
+                        {
+                            if (unreadToMarkSet.Contains(item.UniqueId))
+                            {
+                                item.IsRead = true;
+                            }
+                        }
+
+                        mailDb.UpdateEmailReadStatus(account.Id, folderType, unreadToMarkSet, isRead: true);
+
+                        foreach (uint markedUid in unreadToMarkSet)
+                        {
+                            onEmailReadFlagUpdated?.Invoke(account.Id, folderType, markedUid, true);
+                        }
+
+                        MailDatabaseService.SignalTrayUnreadSync();
                     }
                 }
 

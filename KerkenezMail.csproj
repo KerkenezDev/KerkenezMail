@@ -35,19 +35,4 @@
     <ProjectReference Include="KerkenezMail.Core\KerkenezMail.Core.csproj" />
   </ItemGroup>
 
-  <Target Name="BuildAndEmbedKmail"
-          BeforeTargets="AssignTargetPaths"
-          Condition="'$(SkipEmbedKmail)' != 'true'">
-    <PropertyGroup>
-      <_KmailOutDir>$(MSBuildProjectDirectory)\obj\kmail-embed\</_KmailOutDir>
-      <_KmailExe>$(_KmailOutDir)kmail.exe</_KmailExe>
-      <_KmailNoRestore Condition="Exists('$(MSBuildProjectDirectory)\kmail\obj\project.assets.json')">--no-restore</_KmailNoRestore>
-    </PropertyGroup>
-    <Exec Command="dotnet publish &quot;$(MSBuildProjectDirectory)\kmail\kmail.csproj&quot; -c $(Configuration) -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true $(_KmailNoRestore) -o &quot;$(_KmailOutDir)&quot;" />
-    <ItemGroup>
-      <EmbeddedResource Remove="$(_KmailExe)" />
-      <EmbeddedResource Include="$(_KmailExe)" LogicalName="KerkenezMail.Embedded.kmail.exe" />
-    </ItemGroup>
-  </Target>
-
 </Project>
