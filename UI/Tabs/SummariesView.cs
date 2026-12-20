@@ -1281,6 +1281,8 @@ namespace KerkenezMail.UI.Tabs
                 _emails.AddRange(_folderStorage[folder]);
             }
 
+            _selectedEmailsOrder.Clear();
+            _lvEmails.SelectedItems.Clear();
             PopulateListView();
 
             int unreadCount = _emails.Count(e => !e.IsRead);
@@ -1292,6 +1294,24 @@ namespace KerkenezMail.UI.Tabs
             else if (_configService.Settings.IsAiDisabled)
             {
                 status = Lang.T(StringKeys.StatusAiDisabled);
+            }
+            else if (_configService.Settings.IsKerkenezEngine)
+            {
+                var engineStatus = SummarizationEngineInstallerService.GetStatus();
+                if (!engineStatus.IsInstalled)
+                {
+                    status = Lang.T(StringKeys.StatusKerkenezEngineNotInstalled);
+                }
+                else if (_llamaManager.IsRunning)
+                {
+                    status = _configService.Settings.KerkenezEngineKeepInMemory
+                        ? Lang.T(StringKeys.StatusKerkenezEngineLoaded)
+                        : Lang.T(StringKeys.StatusVramFree);
+                }
+                else
+                {
+                    status = Lang.T(StringKeys.StatusKerkenezEngineReady);
+                }
             }
             else
             {
@@ -1308,14 +1328,7 @@ namespace KerkenezMail.UI.Tabs
                 : Lang.Format(StringKeys.StatusReadyFolder, _emails.Count, folder.GetDisplayName());
             StatusUpdated?.Invoke(metric, status);
 
-            if (_lvEmails.Items.Count > 0)
-            {
-                SelectListViewItemProgrammatically(_lvEmails.Items[0]);
-            }
-            else
-            {
-                ResetEmailPreview();
-            }
+            ResetEmailPreview();
             UpdateActionButtonsVisibility();
 
             // 4. If this folder was never fetched from IMAP yet or forceRefresh is true, fetch it now!
@@ -1327,6 +1340,15 @@ namespace KerkenezMail.UI.Tabs
 
         private static string GetLlamaFailureExplanation(AppSettings settings)
         {
+            if (settings.IsKerkenezEngine)
+            {
+                if (!SummarizationEngineInstallerService.GetStatus().IsInstalled)
+                {
+                    return "Kerkenez Summarization Engine is not installed. Go to Settings > AI Backend and click 'Install Engine'.";
+                }
+                return "Could not start Kerkenez Summarization Engine. Please check Live Logs for details.";
+            }
+
             if (string.IsNullOrWhiteSpace(settings.LlamaModelPath))
             {
                 return "No GGUF model selected. Go to Settings > AI Backend to select a model.";
@@ -1447,12 +1469,30 @@ namespace KerkenezMail.UI.Tabs
 
             try
             {
+                bool isKerkenez = settings.IsKerkenezEngine;
+                bool hasValidKerkenezEngine = isKerkenez && SummarizationEngineInstallerService.GetStatus().IsInstalled;
                 bool isLlama = string.Equals(settings.AiBackend, "LlamaCpp", StringComparison.OrdinalIgnoreCase);
                 bool hasValidLlamaModel = !string.IsNullOrWhiteSpace(settings.LlamaModelPath) && File.Exists(settings.LlamaModelPath);
 
-                // 1. Launch LLM Server in parallel background task ONLY if using local llama.cpp, AI is enabled, and model file exists
+                // 1. Launch local LLM Server in parallel background task ONLY if AI is enabled and model/bundle is ready
                 Task<bool>? serverTask = null;
-                if (!settings.IsAiDisabled && isLlama && settings.AutoStartLlamaServer)
+                if (!settings.IsAiDisabled && isKerkenez)
+                {
+                    if (hasValidKerkenezEngine)
+                    {
+                        serverTask = _llamaManager.StartFromBundleAsync(
+                            ConfigService.SummarizationEngineFolder,
+                            settings.KerkenezEnginePort,
+                            settings.IsKerkenezEngineCpuOnly,
+                            logger: _logger,
+                            ct: ct);
+                    }
+                    else
+                    {
+                        _logger.Report("[!] Kerkenez Summarization Engine is not installed. Go to Settings > AI Backend and click 'Install Engine'.");
+                    }
+                }
+                else if (!settings.IsAiDisabled && isLlama && settings.AutoStartLlamaServer)
                 {
                     if (hasValidLlamaModel)
                     {
@@ -1485,7 +1525,7 @@ namespace KerkenezMail.UI.Tabs
                         if (!queuedSummaryKeys.Add(sumKey)) return;
                     }
 
-                    if (isLlama && !hasValidLlamaModel)
+                    if ((isKerkenez && !hasValidKerkenezEngine) || (isLlama && !hasValidLlamaModel))
                     {
                         emailItem.Status = SummaryState.Failed;
                         emailItem.Summary = GetLlamaFailureExplanation(settings);
@@ -1698,11 +1738,6 @@ namespace KerkenezMail.UI.Tabs
                                         {
                                             _emails.Add(emailItem);
                                             AddEmailItemToListView(emailItem);
-
-                                            if (_lvEmails.SelectedItems.Count == 0 && _lvEmails.Items.Count > 0)
-                                            {
-                                                SelectListViewItemProgrammatically(_lvEmails.Items[0]);
-                                            }
                                         }
                                     }));
                                 }
@@ -1725,7 +1760,7 @@ namespace KerkenezMail.UI.Tabs
                         modelLoadFailed = true;
                     }
                 }
-                else if (!settings.IsAiDisabled && isLlama && !hasValidLlamaModel)
+                else if (!settings.IsAiDisabled && ((isKerkenez && !hasValidKerkenezEngine) || (isLlama && !hasValidLlamaModel)))
                 {
                     modelLoadFailed = true;
                 }
@@ -1753,6 +1788,18 @@ namespace KerkenezMail.UI.Tabs
                     if (modelLoadFailed)
                     {
                         StatusUpdated?.Invoke(Lang.T(StringKeys.StatusModelLoadFailed), Lang.T(StringKeys.StatusVramFree));
+                    }
+                    else if (!settings.IsAiDisabled && isKerkenez)
+                    {
+                        if (!settings.KerkenezEngineKeepInMemory)
+                        {
+                            _llamaManager.Stop(_logger);
+                            StatusUpdated?.Invoke(Lang.T(StringKeys.StatusSyncComplete), Lang.T(StringKeys.StatusVramFree));
+                        }
+                        else
+                        {
+                            StatusUpdated?.Invoke(Lang.T(StringKeys.StatusSyncComplete), Lang.T(StringKeys.StatusKerkenezEngineLoaded));
+                        }
                     }
                     else if (!settings.IsAiDisabled && isLlama && settings.AutoStartLlamaServer)
                     {
@@ -1864,10 +1911,7 @@ namespace KerkenezMail.UI.Tabs
 
                     string summary = await _llmService.SummarizeEmailAsync(email, settings, ct);
                     email.Summary = summary;
-                    email.Status = summary.StartsWith("llama-server", StringComparison.OrdinalIgnoreCase) || 
-                                   summary.StartsWith("Could not", StringComparison.OrdinalIgnoreCase) || 
-                                   summary.StartsWith("No GGUF", StringComparison.OrdinalIgnoreCase) || 
-                                   summary.StartsWith("Model file", StringComparison.OrdinalIgnoreCase)
+                    email.Status = LlmSummarizerService.IsSummaryErrorMessage(summary)
                         ? SummaryState.Failed
                         : SummaryState.Completed;
 
@@ -2135,6 +2179,13 @@ namespace KerkenezMail.UI.Tabs
             UpdateSummaryPaneVisibility(null);
         }
 
+        private string GetEmailSelectionKey(EmailItem email)
+        {
+            return email.UniqueId > 0
+                ? $"{ResolveAccountId(email)}:{(int)email.Folder}:{email.UniqueId}"
+                : email.Id;
+        }
+
         private void PopulateListView()
         {
             if (this.IsDisposed || !this.IsHandleCreated) return;
@@ -2147,6 +2198,15 @@ namespace KerkenezMail.UI.Tabs
                 }
                 catch { }
                 return;
+            }
+
+            var previouslySelectedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ListViewItem selItem in _lvEmails.SelectedItems)
+            {
+                if (selItem.Tag is EmailItem selEmail)
+                {
+                    previouslySelectedKeys.Add(GetEmailSelectionKey(selEmail));
+                }
             }
 
             ResetInboxToolTip();
@@ -2199,21 +2259,22 @@ namespace KerkenezMail.UI.Tabs
 
             _lvEmails.EndUpdate();
 
-            if (_lvEmails.Items.Count > 0)
+            bool restoredSelection = false;
+            if (previouslySelectedKeys.Count > 0)
             {
-                SelectListViewItemProgrammatically(_lvEmails.Items[0]);
+                foreach (ListViewItem item in _lvEmails.Items)
+                {
+                    if (item.Tag is EmailItem em && previouslySelectedKeys.Contains(GetEmailSelectionKey(em)))
+                    {
+                        SelectListViewItemProgrammatically(item);
+                        restoredSelection = true;
+                    }
+                }
             }
-            else
+
+            if (!restoredSelection)
             {
-                _txtSummary.Clear();
-                _rtbEmailBody.Clear();
-                ResetLinkToolTip();
-                _currentEmailLinkSpans.Clear();
-                _lblEmailSubject.Text = "Subject: (No email selected)";
-                _lblEmailMeta.Text = "From: -   •   Date: -   •   Account: -";
-                _btnReply.Visible = false;
-                _btnMoveToInbox.Visible = false;
-                if (_btnAskMore != null) _btnAskMore.Enabled = false;
+                ResetEmailPreview();
             }
         }
 
@@ -2255,6 +2316,7 @@ namespace KerkenezMail.UI.Tabs
             var email = GetCurrentPreviewEmail();
             if (email == null) return;
 
+            bool wasUnread = !email.IsRead;
             DisplayEmail(email);
 
             if (!_isProgrammaticSelection)
@@ -2269,7 +2331,7 @@ namespace KerkenezMail.UI.Tabs
             }
 
             // If batch sync is actively running and this email is unread (queued for auto-summarization), let the batch task handle it
-            if (_isBatchSyncing && !email.IsRead && string.IsNullOrWhiteSpace(email.Summary))
+            if (_isBatchSyncing && wasUnread && string.IsNullOrWhiteSpace(email.Summary))
             {
                 return;
             }
@@ -2281,7 +2343,19 @@ namespace KerkenezMail.UI.Tabs
             }
 
             var settings = _configService.Settings;
+            bool isKerkenez = settings.IsKerkenezEngine;
             bool isLlama = string.Equals(settings.AiBackend, "LlamaCpp", StringComparison.OrdinalIgnoreCase);
+
+            // Fast-check: if using Kerkenez Engine and not installed, do not attempt to start or summarize
+            if (isKerkenez && !SummarizationEngineInstallerService.GetStatus().IsInstalled)
+            {
+                email.Status = SummaryState.Failed;
+                email.Summary = GetLlamaFailureExplanation(settings);
+                _txtSummary.Text = email.Summary;
+                UpdateListViewItemForEmail(email);
+                StatusUpdated?.Invoke(Lang.T(StringKeys.StatusModelLoadFailed), Lang.T(StringKeys.StatusKerkenezEngineNotInstalled));
+                return;
+            }
 
             // Fast-check: if using llama.cpp and no valid model exists, do not attempt to start or summarize
             if (isLlama && (string.IsNullOrWhiteSpace(settings.LlamaModelPath) || !File.Exists(settings.LlamaModelPath)))
@@ -2295,6 +2369,7 @@ namespace KerkenezMail.UI.Tabs
             }
 
             bool needsSummary = string.IsNullOrWhiteSpace(email.Summary) || 
+                                email.Status == SummaryState.Failed ||
                                 email.Summary.Contains("Loading model", StringComparison.OrdinalIgnoreCase) ||
                                 email.Summary.StartsWith("(LLM Error", StringComparison.OrdinalIgnoreCase) ||
                                 email.Summary.StartsWith("(Could not reach LLM", StringComparison.OrdinalIgnoreCase) ||
@@ -2303,12 +2378,31 @@ namespace KerkenezMail.UI.Tabs
             if (needsSummary)
             {
                 _txtSummary.Text = "✨ Generating AI summary for this email...";
-                StatusUpdated?.Invoke($"Summarizing \"{email.Subject}\"...", "In Use (GPU)");
+                string activeDeviceBadge = isKerkenez && settings.IsKerkenezEngineCpuOnly ? "In Use (CPU)" : "In Use (GPU)";
+                StatusUpdated?.Invoke($"Summarizing \"{email.Subject}\"...", activeDeviceBadge);
 
                 email.Status = SummaryState.Summarizing;
                 UpdateListViewItemForEmail(email);
 
-                if (isLlama && settings.AutoStartLlamaServer)
+                if (isKerkenez)
+                {
+                    bool serverStarted = await _llamaManager.StartFromBundleAsync(
+                        ConfigService.SummarizationEngineFolder,
+                        settings.KerkenezEnginePort,
+                        settings.IsKerkenezEngineCpuOnly,
+                        logger: _logger);
+
+                    if (!serverStarted)
+                    {
+                        email.Status = SummaryState.Failed;
+                        email.Summary = GetLlamaFailureExplanation(settings);
+                        _txtSummary.Text = email.Summary;
+                        UpdateListViewItemForEmail(email);
+                        StatusUpdated?.Invoke(Lang.T(StringKeys.StatusModelLoadFailed), Lang.T(StringKeys.StatusVramFree));
+                        return;
+                    }
+                }
+                else if (isLlama && settings.AutoStartLlamaServer)
                 {
                     bool serverStarted = await _llamaManager.StartAsync(
                         settings.LlamaModelPath,
@@ -2331,10 +2425,7 @@ namespace KerkenezMail.UI.Tabs
                 EnsureEmailBodyLoaded(email);
                 string summary = await _llmService.SummarizeEmailAsync(email, settings);
                 email.Summary = summary;
-                email.Status = summary.StartsWith("llama-server", StringComparison.OrdinalIgnoreCase) || 
-                               summary.StartsWith("Could not", StringComparison.OrdinalIgnoreCase) || 
-                               summary.StartsWith("No GGUF", StringComparison.OrdinalIgnoreCase) || 
-                               summary.StartsWith("Model file", StringComparison.OrdinalIgnoreCase)
+                email.Status = LlmSummarizerService.IsSummaryErrorMessage(summary)
                     ? SummaryState.Failed
                     : SummaryState.Completed;
 
@@ -2359,8 +2450,20 @@ namespace KerkenezMail.UI.Tabs
                     DisplayEmail(email);
                 }
 
+                if (isKerkenez)
+                {
+                    if (!settings.KerkenezEngineKeepInMemory && !_isBatchSyncing)
+                    {
+                        _llamaManager.Stop(_logger);
+                        StatusUpdated?.Invoke(Lang.T(StringKeys.StatusSummaryReady), Lang.T(StringKeys.StatusVramFree));
+                    }
+                    else
+                    {
+                        StatusUpdated?.Invoke(Lang.T(StringKeys.StatusSummaryReady), Lang.T(StringKeys.StatusKerkenezEngineLoaded));
+                    }
+                }
                 // If InstantVramUnload is requested and we are using local llama.cpp, free VRAM now
-                if (isLlama && settings.AutoStartLlamaServer)
+                else if (isLlama && settings.AutoStartLlamaServer)
                 {
                     if (settings.InstantVramUnload && !_isBatchSyncing)
                     {
@@ -2456,6 +2559,11 @@ namespace KerkenezMail.UI.Tabs
                 else if (!string.IsNullOrWhiteSpace(email.Summary))
                 {
                     summaryText = email.Summary;
+                }
+                else if (_configService.Settings.IsKerkenezEngine &&
+                         !SummarizationEngineInstallerService.GetStatus().IsInstalled)
+                {
+                    summaryText = GetLlamaFailureExplanation(_configService.Settings);
                 }
                 else if (string.Equals(_configService.Settings.AiBackend, "LlamaCpp", StringComparison.OrdinalIgnoreCase) &&
                          (string.IsNullOrWhiteSpace(_configService.Settings.LlamaModelPath) || !File.Exists(_configService.Settings.LlamaModelPath)))
@@ -2812,19 +2920,12 @@ namespace KerkenezMail.UI.Tabs
             int unreadCount = _emails.Count(em => !em.IsRead);
             UpdateHeaderTitle(_emails.Count, unreadCount);
 
-            if (_lvEmails.Items.Count > 0)
+            if (_lvEmails.Items.Count > 0 && _lvEmails.SelectedItems.Count > 0)
             {
-                if (_lvEmails.SelectedItems.Count == 0)
+                var previewEmail = GetCurrentPreviewEmail();
+                if (previewEmail != null)
                 {
-                    SelectListViewItemProgrammatically(_lvEmails.Items[0]);
-                }
-                else
-                {
-                    var previewEmail = GetCurrentPreviewEmail();
-                    if (previewEmail != null)
-                    {
-                        DisplayEmail(previewEmail);
-                    }
+                    DisplayEmail(previewEmail);
                 }
             }
             else
@@ -2920,19 +3021,12 @@ namespace KerkenezMail.UI.Tabs
             int unreadCount = _emails.Count(em => !em.IsRead);
             UpdateHeaderTitle(_emails.Count, unreadCount);
 
-            if (_lvEmails.Items.Count > 0)
+            if (_lvEmails.Items.Count > 0 && _lvEmails.SelectedItems.Count > 0)
             {
-                if (_lvEmails.SelectedItems.Count == 0)
+                var previewEmail = GetCurrentPreviewEmail();
+                if (previewEmail != null)
                 {
-                    SelectListViewItemProgrammatically(_lvEmails.Items[0]);
-                }
-                else
-                {
-                    var previewEmail = GetCurrentPreviewEmail();
-                    if (previewEmail != null)
-                    {
-                        DisplayEmail(previewEmail);
-                    }
+                    DisplayEmail(previewEmail);
                 }
             }
             else

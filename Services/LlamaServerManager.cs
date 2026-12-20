@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,12 +16,14 @@ namespace KerkenezMail.Services
     {
         private Process? _process;
         private bool _weStartedServer;
+        private string? _startedConfigKey;
         private readonly SemaphoreSlim _lock = new SemaphoreSlim(1, 1);
         private readonly object _stateLock = new object();
         private static readonly HttpClient HttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
         private IntPtr _jobHandle = IntPtr.Zero;
 
         public bool IsRunning => _process != null && !_process.HasExited;
+        public bool OwnsRunningProcess => _weStartedServer && _process != null && !_process.HasExited;
 
         public LlamaServerManager()
         {
@@ -177,14 +182,23 @@ namespace KerkenezMail.Services
             return "llama-server.exe";
         }
 
-        public async Task<bool> IsServerReadyAsync(string host = "127.0.0.1", int port = 8080, CancellationToken ct = default)
+        public Task<bool> IsServerReadyAsync(string host = "127.0.0.1", int port = 8080, CancellationToken ct = default)
+        {
+            return IsServerReadyAsync(host, port, "/health", ct);
+        }
+
+        public async Task<bool> IsServerReadyAsync(string host, int port, string healthEndpoint, CancellationToken ct = default)
         {
             try
             {
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 cts.CancelAfter(TimeSpan.FromSeconds(3));
 
-                var response = await HttpClient.GetAsync($"http://{host}:{port}/health", cts.Token);
+                string ep = string.IsNullOrWhiteSpace(healthEndpoint)
+                    ? "/health"
+                    : (healthEndpoint.StartsWith("/", StringComparison.Ordinal) ? healthEndpoint : "/" + healthEndpoint);
+
+                var response = await HttpClient.GetAsync($"http://{host}:{port}{ep}", cts.Token);
                 if (!response.IsSuccessStatusCode)
                 {
                     return false;
@@ -198,11 +212,286 @@ namespace KerkenezMail.Services
                     return false;
                 }
 
+                string trimmed = content.Trim();
+                if (trimmed.StartsWith("{", StringComparison.Ordinal))
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(trimmed);
+                        if (doc.RootElement.TryGetProperty("status", out var statusProp) &&
+                            statusProp.ValueKind == JsonValueKind.String)
+                        {
+                            string statusVal = statusProp.GetString() ?? string.Empty;
+                            return string.Equals(statusVal, "ok", StringComparison.OrdinalIgnoreCase);
+                        }
+                    }
+                    catch
+                    {
+                        // Non-standard JSON response on HTTP 200
+                    }
+                }
+
                 return true;
             }
             catch
             {
                 return false;
+            }
+        }
+
+        public static List<string> BuildBundleArguments(EngineBundleManifest manifest, string modelPath, string host, int port, bool cpuOnly)
+        {
+            var template = cpuOnly ? manifest.CpuFallbackArgs : manifest.DefaultArgs;
+            if (template == null || template.Count == 0)
+            {
+                template = new List<string>
+                {
+                    "-m", "{model}",
+                    "--host", "{host}",
+                    "--port", "{port}",
+                    "-ngl", cpuOnly ? "0" : "99",
+                    "-c", "8192",
+                    "--parallel", "1",
+                    "--flash-attn", "on",
+                    "--cache-type-k", "q8_0",
+                    "--cache-type-v", "q8_0",
+                    "--reasoning", "off",
+                    "--no-webui",
+                    "-lv", "0"
+                };
+            }
+
+            string portStr = port.ToString(CultureInfo.InvariantCulture);
+            var resolved = new List<string>(template.Count);
+            foreach (var raw in template)
+            {
+                if (raw == null) continue;
+                string arg = raw
+                    .Replace("{model}", modelPath, StringComparison.Ordinal)
+                    .Replace("{host}", host, StringComparison.Ordinal)
+                    .Replace("{port}", portStr, StringComparison.Ordinal);
+                resolved.Add(arg);
+            }
+
+            return resolved;
+        }
+
+        public async Task<bool> StartFromBundleAsync(
+            string bundleDir,
+            int port,
+            bool cpuOnly,
+            IProgress<string>? logger = null,
+            CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(bundleDir))
+            {
+                logger?.Report("[!] Kerkenez Summarization Engine directory is not configured.");
+                return false;
+            }
+
+            var manifest = SummarizationEngineInstallerService.LoadBundleManifest(bundleDir);
+            string host = string.IsNullOrWhiteSpace(manifest?.DefaultHost) ? "127.0.0.1" : manifest.DefaultHost.Trim();
+            int effectivePort = port > 0 && port <= 65535
+                ? port
+                : (manifest?.DefaultPort > 0 ? manifest.DefaultPort : SummarizationEngineInstallerService.DefaultPort);
+            string healthEndpoint = string.IsNullOrWhiteSpace(manifest?.HealthEndpoint) ? "/health" : manifest.HealthEndpoint.Trim();
+            string configKey = $"bundle|{Path.GetFullPath(bundleDir)}|{host}|{effectivePort}|{(cpuOnly ? "cpu" : "gpu")}";
+
+            bool ownsDifferentConfig;
+            lock (_stateLock)
+            {
+                ownsDifferentConfig = _weStartedServer && _process != null && !_process.HasExited &&
+                    !string.Equals(_startedConfigKey, configKey, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Fast-path: reuse already running shared engine on this port (e.g. started by KerkenezNews or ourselves with matching config)
+            if (!ownsDifferentConfig && await IsServerReadyAsync(host, effectivePort, healthEndpoint, ct))
+            {
+                if (!OwnsRunningProcess)
+                {
+                    logger?.Report($"[✓] Reusing shared Kerkenez Summarization Engine on http://{host}:{effectivePort}");
+                }
+                return true;
+            }
+
+            try
+            {
+                await _lock.WaitAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+
+            try
+            {
+                // If we own a running process launched with a different configuration (e.g. GPU vs CPU or different port), stop it cleanly first
+                bool needRestartOwned;
+                lock (_stateLock)
+                {
+                    needRestartOwned = _weStartedServer && _process != null && !_process.HasExited &&
+                        !string.Equals(_startedConfigKey, configKey, StringComparison.OrdinalIgnoreCase);
+                }
+                if (needRestartOwned)
+                {
+                    StopInternal(logger);
+                }
+
+                // Re-check readiness after acquiring lock (handles concurrent launch or shared KerkenezNews server)
+                if (await IsServerReadyAsync(host, effectivePort, healthEndpoint, ct))
+                {
+                    if (!OwnsRunningProcess)
+                    {
+                        logger?.Report($"[✓] Reusing shared Kerkenez Summarization Engine on http://{host}:{effectivePort}");
+                    }
+                    return true;
+                }
+
+                manifest = SummarizationEngineInstallerService.LoadBundleManifest(bundleDir);
+                if (manifest == null)
+                {
+                    logger?.Report($"[!] Kerkenez Summarization Engine bundle.json not found or invalid in: {bundleDir}");
+                    return false;
+                }
+
+                string binaryPath = Path.Combine(bundleDir, manifest.Binary);
+                string modelPath = Path.Combine(bundleDir, manifest.Model);
+
+                if (!File.Exists(binaryPath))
+                {
+                    logger?.Report($"[!] Kerkenez Summarization Engine binary not found at: {binaryPath}");
+                    return false;
+                }
+
+                if (!File.Exists(modelPath))
+                {
+                    logger?.Report($"[!] Kerkenez Summarization Engine model not found at: {modelPath}");
+                    return false;
+                }
+
+                if (ct.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                // Clean up exited process handle if any
+                lock (_stateLock)
+                {
+                    if (_process != null && _process.HasExited)
+                    {
+                        try { _process.Dispose(); } catch { }
+                        _process = null;
+                        _weStartedServer = false;
+                        _startedConfigKey = null;
+                    }
+                }
+
+                Process? currentProc;
+                lock (_stateLock)
+                {
+                    currentProc = _process;
+                }
+
+                if (currentProc == null || currentProc.HasExited)
+                {
+                    string modeLabel = cpuOnly ? "CPU Only" : "GPU (Vulkan — Auto CPU Fallback)";
+                    logger?.Report($"[*] Launching Kerkenez Summarization Engine v{manifest.EngineVersion} ({manifest.ModelId} {manifest.Quant}) on port {effectivePort} [{modeLabel}]...");
+
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = binaryPath,
+                        WorkingDirectory = bundleDir,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = false,
+                        RedirectStandardError = false
+                    };
+
+                    var args = BuildBundleArguments(manifest, modelPath, host, effectivePort, cpuOnly);
+                    foreach (var arg in args)
+                    {
+                        psi.ArgumentList.Add(arg);
+                    }
+
+                    Process? proc = null;
+                    try
+                    {
+                        proc = Process.Start(psi);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger?.Report($"[!] Failed to spawn Kerkenez Summarization Engine: {ex.Message}");
+                        return false;
+                    }
+
+                    if (proc == null)
+                    {
+                        logger?.Report("[!] Failed to spawn Kerkenez Summarization Engine process.");
+                        return false;
+                    }
+
+                    lock (_stateLock)
+                    {
+                        _process = proc;
+                        _weStartedServer = true;
+                        _startedConfigKey = configKey;
+                        currentProc = proc;
+                    }
+
+                    AssignToJob(proc);
+                }
+
+                const int waitTimeoutSeconds = 45;
+                var startTime = DateTime.UtcNow;
+                while ((DateTime.UtcNow - startTime).TotalSeconds < waitTimeoutSeconds)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        StopInternal(logger);
+                        return false;
+                    }
+
+                    if (currentProc.HasExited)
+                    {
+                        logger?.Report($"[!] Kerkenez Summarization Engine exited early with code {currentProc.ExitCode}");
+                        lock (_stateLock)
+                        {
+                            if (_process == currentProc)
+                            {
+                                _process = null;
+                                _weStartedServer = false;
+                                _startedConfigKey = null;
+                            }
+                        }
+                        return false;
+                    }
+
+                    if (await IsServerReadyAsync(host, effectivePort, healthEndpoint, ct))
+                    {
+                        logger?.Report($"[✓] Kerkenez Summarization Engine is ready and listening on http://{host}:{effectivePort}");
+                        return true;
+                    }
+
+                    await Task.Delay(400, ct);
+                }
+
+                logger?.Report("[!] Timed out waiting for Kerkenez Summarization Engine to initialize.");
+                StopInternal(logger);
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                StopInternal(logger);
+                return false;
+            }
+            catch (Exception ex)
+            {
+                logger?.Report($"[!] Failed to launch Kerkenez Summarization Engine: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                _lock.Release();
             }
         }
 
@@ -216,8 +505,16 @@ namespace KerkenezMail.Services
             IProgress<string>? logger = null,
             CancellationToken ct = default)
         {
+            string configKey = $"llama|{modelPath}|{host}|{port}|{ngl}|{contextSize}";
+            bool ownsDifferentConfig;
+            lock (_stateLock)
+            {
+                ownsDifferentConfig = _weStartedServer && _process != null && !_process.HasExited &&
+                    !string.Equals(_startedConfigKey, configKey, StringComparison.OrdinalIgnoreCase);
+            }
+
             // Fast-path: check if server is already running and responsive
-            if (await IsServerReadyAsync(host, port, ct))
+            if (!ownsDifferentConfig && await IsServerReadyAsync(host, port, ct))
             {
                 return true;
             }
@@ -234,6 +531,17 @@ namespace KerkenezMail.Services
 
             try
             {
+                bool needRestartOwned;
+                lock (_stateLock)
+                {
+                    needRestartOwned = _weStartedServer && _process != null && !_process.HasExited &&
+                        !string.Equals(_startedConfigKey, configKey, StringComparison.OrdinalIgnoreCase);
+                }
+                if (needRestartOwned)
+                {
+                    StopInternal(logger);
+                }
+
                 // Re-check after acquiring lock in case another thread just initialized it
                 if (await IsServerReadyAsync(host, port, ct))
                 {
@@ -265,6 +573,7 @@ namespace KerkenezMail.Services
                         try { _process.Dispose(); } catch { }
                         _process = null;
                         _weStartedServer = false;
+                        _startedConfigKey = null;
                     }
                 }
 
@@ -285,7 +594,7 @@ namespace KerkenezMail.Services
                     var psi = new ProcessStartInfo
                     {
                         FileName = exePath,
-                        Arguments = $"-m \"{modelPath}\" --port {port} --host {host} -ngl {ngl} -c {ctx} --parallel 1 -lv 0",
+                        Arguments = $"-m \"{modelPath}\" --port {port} --host {host} -ngl {ngl} -c {ctx} --parallel 1 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --reasoning off --no-webui -lv 0",
                         UseShellExecute = false,
                         CreateNoWindow = true,
                         RedirectStandardOutput = false,
@@ -313,6 +622,7 @@ namespace KerkenezMail.Services
                     {
                         _process = proc;
                         _weStartedServer = true;
+                        _startedConfigKey = configKey;
                         currentProc = proc;
                     }
 
@@ -339,6 +649,7 @@ namespace KerkenezMail.Services
                             {
                                 _process = null;
                                 _weStartedServer = false;
+                                _startedConfigKey = null;
                             }
                         }
                         return false;
@@ -388,6 +699,7 @@ namespace KerkenezMail.Services
                     procToKill = _process;
                     _process = null;
                     _weStartedServer = false;
+                    _startedConfigKey = null;
                 }
             }
 
@@ -415,10 +727,7 @@ namespace KerkenezMail.Services
                     catch { }
                 }
             }
-            else
-            {
-                KillAnyRunningLlamaServer(logger);
-            }
+            // Note: Never kill externally owned shared llama-server instances (e.g., started by KerkenezNews on shared port 18787).
         }
 
         public static void KillAnyRunningLlamaServer(IProgress<string>? logger = null)

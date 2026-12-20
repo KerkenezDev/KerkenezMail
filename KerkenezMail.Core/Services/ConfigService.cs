@@ -49,6 +49,10 @@ namespace KerkenezMail.Services
 
         public static readonly string KmailExePath = Path.Combine(SuiteCliBinFolder, "kmail.exe");
 
+        public static readonly string SummarizationEngineFolder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Programs", "Kerkenez", "SummarizationEngine");
+
         public static Func<string>? CurrentVersionProvider { get; set; }
 
         public static string GetCurrentVersion()
@@ -84,7 +88,7 @@ namespace KerkenezMail.Services
             }
             catch { }
 
-            return "1.2.1";
+            return "1.3.0";
         }
 
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
@@ -179,15 +183,24 @@ namespace KerkenezMail.Services
             return defaults;
         }
 
-        private static AppSettings HealAndNormalizeSettings(AppSettings s)
+        public static AppSettings HealAndNormalizeSettings(AppSettings s)
         {
             if (s == null) return AppSettings.CreateDefault();
 
-            // 1. Heal AI Backend
+            // 1. Heal AI Backend (default blank/null to KerkenezEngine; preserve existing explicit backends)
             if (string.IsNullOrWhiteSpace(s.AiBackend))
             {
-                s.AiBackend = "LlamaCpp";
+                s.AiBackend = "KerkenezEngine";
             }
+
+            // 1B. Heal Kerkenez Summarization Engine settings
+            if (s.KerkenezEnginePort <= 0 || s.KerkenezEnginePort > 65535)
+            {
+                s.KerkenezEnginePort = SummarizationEngineInstallerService.DefaultPort;
+            }
+            s.KerkenezEngineDevice = string.Equals(s.KerkenezEngineDevice, "Cpu", StringComparison.OrdinalIgnoreCase)
+                ? "Cpu"
+                : "Gpu";
 
             // 2. Heal llama.cpp settings
             if (s.LlamaServerPort <= 0) s.LlamaServerPort = 8080;
@@ -280,13 +293,23 @@ namespace KerkenezMail.Services
                 s.MailDbFolderRules = normalizedRules;
             }
             s.MailDbRetentionDays = s.GetFolderRetentionDays(MailFolderType.Inbox);
+            bool isLegacyDefaultSummaryPrompt = !string.IsNullOrWhiteSpace(s.SystemPrompt) &&
+                s.SystemPrompt.StartsWith("You are an executive assistant analyzing and summarizing incoming emails for the user.", StringComparison.Ordinal) &&
+                s.SystemPrompt.Contains("4. Reasoning Models: If using a reasoning/thinking model", StringComparison.Ordinal);
+
             if (string.IsNullOrWhiteSpace(s.SystemPrompt) || 
                 !s.SystemPrompt.Contains("Priority", StringComparison.OrdinalIgnoreCase) ||
+                isLegacyDefaultSummaryPrompt ||
                 (s.SystemPrompt.Contains("Action required", StringComparison.OrdinalIgnoreCase) && !s.SystemPrompt.Contains("Priority 2 (Normal - DEFAULT", StringComparison.OrdinalIgnoreCase)))
             {
                 s.SystemPrompt = AppSettings.CreateDefault().SystemPrompt;
             }
-            if (string.IsNullOrWhiteSpace(s.AskMoreSystemPrompt))
+
+            bool isLegacyDefaultAskMorePrompt = !string.IsNullOrWhiteSpace(s.AskMoreSystemPrompt) &&
+                s.AskMoreSystemPrompt.StartsWith("You are a precise assistant answering the user's question about a specific email.", StringComparison.Ordinal) &&
+                s.AskMoreSystemPrompt.Contains("5. Reasoning Models: If using a reasoning/thinking model", StringComparison.Ordinal);
+
+            if (string.IsNullOrWhiteSpace(s.AskMoreSystemPrompt) || isLegacyDefaultAskMorePrompt)
             {
                 s.AskMoreSystemPrompt = AppSettings.CreateDefault().AskMoreSystemPrompt;
             }

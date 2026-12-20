@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
@@ -36,6 +37,7 @@ namespace KerkenezMail.Tests
                 await RunTestAsync("V2 KmailAgentService.SendEmailAsync, Lock Auto-Reject, GetSendStatus & Pause", () => TestV2AgentSendFlowAsync(testRoot));
                 RunTest("KT-102 SHA-256 manifest parsing, file verification & no embedded kmail.exe", () => TestKmailInstallerVerification(testRoot));
                 RunTest("KT-13 Schema v3 -> v4 migration, pending_read_marks CRUD, unread counts & AppSettings migration", () => TestReadStatusSyncAndSchemaV4(testRoot));
+                RunTest("KT-194 KerkenezEngine defaults, healing, bundle.json sampling, update check & atomic zip install", () => TestKerkenezEngineIntegration(testRoot));
 
                 Console.WriteLine();
                 Console.WriteLine($"Tests completed: {_passed} passed, {_failed} failed.");
@@ -799,6 +801,145 @@ PRAGMA user_version = 3;";
             Assert(rotated && reencrypted >= 2, $"Expected key rotation to re-encrypt remaining rows on Schema v4, got {reencrypted}.");
             Assert(vault.GetMetadataOnly().KeyCount == 1 && vault.GetMetadataOnly().ActiveKeyId == 2,
                 "Old key should be retired after Schema v4 key rotation.");
+        }
+
+        private static void TestKerkenezEngineIntegration(string root)
+        {
+            // 1. New install defaults
+            var def = AppSettings.CreateDefault();
+            Assert(def.AiBackend == "KerkenezEngine", $"Expected default AiBackend=KerkenezEngine, got {def.AiBackend}.");
+            Assert(def.IsKerkenezEngine, "Expected IsKerkenezEngine=true.");
+            Assert(def.KerkenezEnginePort == 18787, $"Expected default port 18787, got {def.KerkenezEnginePort}.");
+            Assert(def.KerkenezEngineDevice == "Gpu" && !def.IsKerkenezEngineCpuOnly, "Expected default device Gpu.");
+            Assert(def.KerkenezEngineKeepInMemory, "Expected default KeepInMemory=true.");
+            Assert(def.MaxSummaryEmailChars == 12000, $"Expected default MaxSummaryEmailChars=12000, got {def.MaxSummaryEmailChars}.");
+            Assert(def.GetEffectiveEndpointUrl() == "http://127.0.0.1:18787/v1/chat/completions", "Endpoint URL mismatch for KerkenezEngine.");
+            Assert(!def.SystemPrompt.Contains("4. Reasoning Models", StringComparison.OrdinalIgnoreCase), "Summary prompt should remove Reasoning Rule 4.");
+            Assert(!def.AskMoreSystemPrompt.Contains("5. Reasoning Models", StringComparison.OrdinalIgnoreCase), "AskMore prompt should remove Reasoning Rule 5.");
+
+            // 2. Existing user backends preserved; blank/invalid values healed
+            foreach (var existing in new[] { "LlamaCpp", "Ollama", "Cloud", "None" })
+            {
+                string json = $"{{\"AiBackend\":\"{existing}\",\"MaxSummaryEmailChars\":4000,\"KerkenezEnginePort\":0,\"KerkenezEngineDevice\":\"cpu\"}}";
+                var loaded = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(json)!;
+                var healed = ConfigService.HealAndNormalizeSettings(loaded);
+                Assert(healed.AiBackend == existing, $"Existing backend '{existing}' must be preserved, got '{healed.AiBackend}'.");
+                Assert(healed.MaxSummaryEmailChars == 4000, "Existing user MaxSummaryEmailChars override must be preserved.");
+                Assert(healed.KerkenezEnginePort == 18787, "Invalid port <= 0 must heal to 18787.");
+                Assert(healed.KerkenezEngineDevice == "Cpu", "Device 'cpu' must normalize to 'Cpu'.");
+            }
+
+            var blankBackend = ConfigService.HealAndNormalizeSettings(new AppSettings { AiBackend = "", KerkenezEngineDevice = "unknown", KerkenezEnginePort = -5 });
+            Assert(blankBackend.AiBackend == "KerkenezEngine", "Blank AiBackend must default to KerkenezEngine.");
+            Assert(blankBackend.KerkenezEngineDevice == "Gpu", "Invalid device must normalize to Gpu.");
+            Assert(blankBackend.KerkenezEnginePort == 18787, "Negative port must heal to 18787.");
+
+            // Custom user prompt preserved while untouched legacy default migrates
+            var customPrompt = ConfigService.HealAndNormalizeSettings(new AppSettings
+            {
+                SystemPrompt = "My custom Priority prompt",
+                AskMoreSystemPrompt = "My custom AskMore prompt"
+            });
+            Assert(customPrompt.SystemPrompt == "My custom Priority prompt", "Custom SystemPrompt should be preserved.");
+            Assert(customPrompt.AskMoreSystemPrompt == "My custom AskMore prompt", "Custom AskMoreSystemPrompt should be preserved.");
+
+            // 3. Version comparison & GitHub releases/latest parsing
+            Assert(!SummarizationEngineInstallerService.IsNewerVersion("1.0.0", "v1.0.0"), "v1.0.0 should not be newer than 1.0.0.");
+            Assert(SummarizationEngineInstallerService.IsNewerVersion("1.0.0", "v1.0.1"), "v1.0.1 must be newer than 1.0.0.");
+            Assert(SummarizationEngineInstallerService.IsNewerVersion("1.0.0", "v1.2.0"), "v1.2.0 must be newer than 1.0.0.");
+            Assert(!SummarizationEngineInstallerService.IsNewerVersion("1.2.0", "v1.1.9"), "v1.1.9 must not be newer than 1.2.0.");
+
+            string sampleReleaseJson = @"{
+              ""tag_name"": ""v1.1.0"",
+              ""assets"": [
+                { ""name"": ""kerkenez-summarization-engine-win-x64.zip"", ""browser_download_url"": ""https://github.com/KerkenezDev/summarization-engine/releases/download/v1.1.0/kerkenez-summarization-engine-win-x64.zip"" },
+                { ""name"": ""kerkenez-summarization-engine-win-x64.zip.sha256"", ""browser_download_url"": ""https://github.com/KerkenezDev/summarization-engine/releases/download/v1.1.0/kerkenez-summarization-engine-win-x64.zip.sha256"" }
+              ]
+            }";
+            var fakeInstalled10 = new SummarizationEngineStatus { IsInstalled = true, IsBundleValid = true, InstalledVersion = "1.0.0" };
+            var checkUpdate = SummarizationEngineInstallerService.ParseLatestReleaseResponse(sampleReleaseJson, fakeInstalled10);
+            Assert(checkUpdate.Success && checkUpdate.UpdateAvailable && checkUpdate.LatestVersion == "1.1.0", "Expected update available 1.0.0 -> 1.1.0.");
+            Assert(checkUpdate.ZipDownloadUrl!.EndsWith("kerkenez-summarization-engine-win-x64.zip"), "Zip asset URL not extracted.");
+
+            var fakeInstalled11 = new SummarizationEngineStatus { IsInstalled = true, IsBundleValid = true, InstalledVersion = "1.1.0" };
+            var checkUpToDate = SummarizationEngineInstallerService.ParseLatestReleaseResponse(sampleReleaseJson, fakeInstalled11);
+            Assert(checkUpToDate.Success && !checkUpToDate.UpdateAvailable, "Expected up-to-date when installed == latest.");
+
+            // 4. Synthetic verified bundle zip install, bundle.json sampling read & atomic update swap
+            string engineParent = Path.Combine(root, "engine_test");
+            string targetDir = Path.Combine(engineParent, "SummarizationEngine");
+            Directory.CreateDirectory(engineParent);
+
+            string CreateSyntheticBundleZip(string version)
+            {
+                string zipPath = Path.Combine(engineParent, $"bundle_{version}.zip");
+                using var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create);
+                using (var w = new StreamWriter(archive.CreateEntry("bundle.json").Open()))
+                {
+                    w.Write($@"{{
+                      ""schema_version"": 1,
+                      ""engine_version"": ""{version}"",
+                      ""binary"": ""llama-server.exe"",
+                      ""model"": ""model.gguf"",
+                      ""model_id"": ""kerkenez-sum-qwen3-1.7b"",
+                      ""quant"": ""IQ4_XS"",
+                      ""default_host"": ""127.0.0.1"",
+                      ""default_port"": 18787,
+                      ""default_args"": [""-m"", ""{{model}}"", ""--port"", ""{{port}}"", ""-ngl"", ""99""],
+                      ""cpu_fallback_args"": [""-m"", ""{{model}}"", ""--port"", ""{{port}}"", ""-ngl"", ""0""],
+                      ""recommended_sampling"": {{
+                        ""mail_summary"": {{ ""temperature"": 0.2, ""max_tokens"": 256 }},
+                        ""ask_more"": {{ ""temperature"": 0.0, ""max_tokens"": 1024 }}
+                      }}
+                    }}");
+                }
+                using (var w = new StreamWriter(archive.CreateEntry("llama-server.exe").Open())) w.Write("stub-exe-" + version);
+                using (var w = new StreamWriter(archive.CreateEntry("model.gguf").Open())) w.Write("stub-gguf-" + version);
+                return zipPath;
+            }
+
+            string zip10 = CreateSyntheticBundleZip("1.0.0");
+            bool stopCalled = false;
+            var res10 = SummarizationEngineInstallerService.InstallFromVerifiedArchive(
+                zip10,
+                targetDir,
+                Path.Combine(engineParent, "staging10"),
+                Path.Combine(engineParent, "backup10"),
+                stopOwnedEngine: () => stopCalled = true);
+            Assert(res10.Success && res10.InstalledVersion == "1.0.0" && stopCalled, $"Fresh bundle install failed: {res10.Message}");
+
+            var st10 = SummarizationEngineInstallerService.GetStatus(targetDir);
+            Assert(st10.IsInstalled && st10.IsBundleValid && st10.InstalledVersion == "1.0.0", "Installed status mismatch for v1.0.0.");
+
+            var (sumTemp, sumTok) = SummarizationEngineInstallerService.GetRecommendedSampling("mail_summary", 0.5, 500, targetDir);
+            Assert(Math.Abs(sumTemp - 0.2) < 1e-6 && sumTok == 256, $"Unexpected mail_summary sampling: {sumTemp}, {sumTok}");
+
+            var (askTemp, askTok) = SummarizationEngineInstallerService.GetRecommendedSampling("ask_more", 0.5, 500, targetDir);
+            Assert(Math.Abs(askTemp - 0.0) < 1e-6 && askTok == 1024, $"Unexpected ask_more sampling: {askTemp}, {askTok}");
+
+            // Atomic update swap v1.0.0 -> v1.1.0
+            string zip11 = CreateSyntheticBundleZip("1.1.0");
+            var res11 = SummarizationEngineInstallerService.InstallFromVerifiedArchive(
+                zip11,
+                targetDir,
+                Path.Combine(engineParent, "staging11"),
+                Path.Combine(engineParent, "backup11"));
+            Assert(res11.Success && res11.InstalledVersion == "1.1.0", $"Atomic update swap failed: {res11.Message}");
+            Assert(SummarizationEngineInstallerService.GetStatus(targetDir).InstalledVersion == "1.1.0", "Version did not update to 1.1.0.");
+
+            // Zip slip traversal entry must be rejected
+            string evilZip = Path.Combine(engineParent, "evil.zip");
+            using (var archive = ZipFile.Open(evilZip, ZipArchiveMode.Create))
+            {
+                using var w = new StreamWriter(archive.CreateEntry("../escape.txt").Open());
+                w.Write("evil");
+            }
+            var evilRes = SummarizationEngineInstallerService.InstallFromVerifiedArchive(
+                evilZip,
+                Path.Combine(engineParent, "EvilTarget"),
+                Path.Combine(engineParent, "stagingEvil"),
+                Path.Combine(engineParent, "backupEvil"));
+            Assert(!evilRes.Success, "Zip traversal archive must be rejected.");
         }
     }
 }

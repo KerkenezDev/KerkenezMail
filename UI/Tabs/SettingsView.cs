@@ -17,6 +17,7 @@ namespace KerkenezMail.UI.Tabs
         private readonly LlmSummarizerService _llmService;
         private readonly MailDatabaseService? _mailDb;
         private readonly AgentSettingsService _agentSettingsService;
+        private readonly LlamaServerManager? _llamaManager;
         private readonly IProgress<string> _logger;
 
         // AI Backend Selection & Containers
@@ -25,11 +26,13 @@ namespace KerkenezMail.UI.Tabs
 
         private ComboBox _cboAiBackend = null!;
         private FlowLayoutPanel _barBackendOptions = null!;
+        private Button _btnBackendKerkenezEngine = null!;
         private Button _btnBackendLlama = null!;
         private Button _btnBackendOllama = null!;
         private Button _btnBackendCloud = null!;
         private Button _btnBackendNoAi = null!;
         private Panel _pnlBatteryActiveWarning = null!;
+        private FlowLayoutPanel _pnlKerkenezEngineContainer = null!;
         private FlowLayoutPanel _pnlLlamaContainer = null!;
         private FlowLayoutPanel _pnlOllamaContainer = null!;
         private FlowLayoutPanel _pnlCloudContainer = null!;
@@ -38,6 +41,21 @@ namespace KerkenezMail.UI.Tabs
         private Label _lblTokenTip = null!;
         private FlowLayoutPanel _pnlEmailLengthContainer = null!;
         private FlowLayoutPanel _rowTestLlm = null!;
+
+        // 0. Kerkenez Engine controls
+        private Label _lblKerkenezStatusBadge = null!;
+        private Button _btnKerkenezAction = null!;
+        private Button _btnKerkenezCancel = null!;
+        private Label _lblKerkenezProgress = null!;
+        private Label _lblKerkenezRunOn = null!;
+        private ComboBox _cboKerkenezDevice = null!;
+        private CheckBox _chkKerkenezKeepInMemory = null!;
+        private Label _lblKerkenezPort = null!;
+        private NumericUpDown _numKerkenezPort = null!;
+        private Label _lblKerkenezPortHint = null!;
+        private bool _isKerkenezBusy = false;
+        private string? _availableKerkenezUpdateVersion;
+        private CancellationTokenSource? _kerkenezOpCts;
 
         // 1.5. Battery Saver controls
         private CheckBox _chkDisableAiOnBattery = null!;
@@ -141,8 +159,8 @@ namespace KerkenezMail.UI.Tabs
         private Label _lblCharPresets = null!;
         private Button _btnPreset4k = null!;
         private Button _btnPreset8k = null!;
+        private Button _btnPreset12k = null!;
         private Button _btnPreset16k = null!;
-        private Button _btnPreset32k = null!;
         private Button _btnPresetInf = null!;
         private Label _lblSecBattery = null!;
         private Label _lblBatteryDesc = null!;
@@ -249,12 +267,14 @@ namespace KerkenezMail.UI.Tabs
             LlmSummarizerService llmService,
             IProgress<string> logger,
             MailDatabaseService? mailDb = null,
-            AgentSettingsService? agentSettingsService = null)
+            AgentSettingsService? agentSettingsService = null,
+            LlamaServerManager? llamaManager = null)
         {
             _configService = configService;
             _llmService = llmService;
             _mailDb = mailDb;
             _agentSettingsService = agentSettingsService ?? new AgentSettingsService();
+            _llamaManager = llamaManager;
             _logger = logger;
 
             InitializeComponent();
@@ -302,23 +322,25 @@ namespace KerkenezMail.UI.Tabs
                 Margin = new Padding(0, 0, 0, 6)
             };
 
-            // 4 Top Bar Backend Option Buttons (side-by-side)
+            // 5 Top Bar Backend Option Buttons (wraps cleanly on narrower DPI/windows)
             _barBackendOptions = new FlowLayoutPanel
             {
                 Width = ContentW - 28,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false,
+                WrapContents = true,
                 Padding = new Padding(0, 2, 0, 8),
                 Margin = new Padding(0, 0, 0, 10)
             };
 
-            _btnBackendLlama = CreateBackendOptionButton("🦙  Local llama.cpp", 0);
-            _btnBackendOllama = CreateBackendOptionButton("🦙  Local Ollama", 1);
-            _btnBackendCloud = CreateBackendOptionButton("☁️  Cloud / Custom API", 2);
-            _btnBackendNoAi = CreateBackendOptionButton("🚫  No AI (Disabled)", 3);
+            _btnBackendKerkenezEngine = CreateBackendOptionButton("⚡  Kerkenez Engine", 0);
+            _btnBackendLlama = CreateBackendOptionButton("🦙  Local llama.cpp", 1);
+            _btnBackendOllama = CreateBackendOptionButton("🦙  Local Ollama", 2);
+            _btnBackendCloud = CreateBackendOptionButton("☁️  Cloud / Custom API", 3);
+            _btnBackendNoAi = CreateBackendOptionButton("🚫  No AI (Disabled)", 4);
 
+            _barBackendOptions.Controls.Add(_btnBackendKerkenezEngine);
             _barBackendOptions.Controls.Add(_btnBackendLlama);
             _barBackendOptions.Controls.Add(_btnBackendOllama);
             _barBackendOptions.Controls.Add(_btnBackendCloud);
@@ -377,12 +399,206 @@ namespace KerkenezMail.UI.Tabs
                 Margin = new Padding(0),
                 Visible = false
             };
+            _cboAiBackend.Items.Add("⚡  Kerkenez Engine");
             _cboAiBackend.Items.Add("🦙  Local llama.cpp (Embedded GGUF)");
             _cboAiBackend.Items.Add("🦙  Local Ollama (localhost:11434)");
             _cboAiBackend.Items.Add("☁️  Cloud / Custom API (OpenAI, OpenRouter, Groq, DeepSeek)");
             _cboAiBackend.Items.Add("🚫  No AI (Disable Priority & Summarizing)");
             _cboAiBackend.SelectedIndex = 0;
             _cboAiBackend.SelectedIndexChanged += (s, e) => UpdateAiBackendPanelsVisibility();
+
+            // ------------------ 1.0 Kerkenez Engine Container (Zero-Bloat Default) ------------------
+            _pnlKerkenezEngineContainer = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+
+            var pnlEngineStatusCard = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                BackColor = Color.FromArgb(248, 250, 253),
+                Padding = new Padding(12, 10, 12, 10),
+                Margin = new Padding(0, 0, 0, 12)
+            };
+            pnlEngineStatusCard.Paint += (s, e) =>
+            {
+                using var pen = new Pen(Color.FromArgb(215, 226, 240), 1);
+                e.Graphics.DrawRectangle(pen, 0, 0, pnlEngineStatusCard.Width - 1, pnlEngineStatusCard.Height - 1);
+            };
+
+            _lblKerkenezStatusBadge = new Label
+            {
+                Text = "●  Not installed",
+                AutoSize = true,
+                MaximumSize = new Size(ContentW - 56, 0),
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(145, 95, 0),
+                Margin = new Padding(0, 0, 0, 8)
+            };
+
+            var rowEngineActions = new FlowLayoutPanel
+            {
+                Width = ContentW - 56,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 4)
+            };
+
+            _btnKerkenezAction = new Button
+            {
+                Text = "⬇️  Install Engine",
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(0, 32),
+                Padding = new Padding(14, 5, 14, 5),
+                Margin = new Padding(0, 0, 8, 4),
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(0, 102, 204),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            _btnKerkenezAction.FlatAppearance.BorderSize = 1;
+            _btnKerkenezAction.FlatAppearance.BorderColor = Color.FromArgb(0, 90, 180);
+            _btnKerkenezAction.Click += OnKerkenezActionClick;
+
+            _btnKerkenezCancel = new Button
+            {
+                Text = "Cancel",
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(0, 32),
+                Padding = new Padding(12, 5, 12, 5),
+                Margin = new Padding(0, 0, 8, 4),
+                Font = new Font("Segoe UI", 8.75F),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand,
+                Visible = false
+            };
+            _btnKerkenezCancel.Click += (s, e) =>
+            {
+                try { _kerkenezOpCts?.Cancel(); } catch { }
+            };
+
+            _lblKerkenezProgress = new Label
+            {
+                Text = "",
+                AutoSize = true,
+                MaximumSize = new Size(ContentW - 60, 0),
+                Font = new Font("Segoe UI", 8.5F),
+                ForeColor = Color.FromArgb(75, 85, 100),
+                Margin = new Padding(0, 7, 0, 4)
+            };
+
+            rowEngineActions.Controls.Add(_btnKerkenezAction);
+            rowEngineActions.Controls.Add(_btnKerkenezCancel);
+            rowEngineActions.Controls.Add(_lblKerkenezProgress);
+
+            pnlEngineStatusCard.Controls.Add(_lblKerkenezStatusBadge);
+            pnlEngineStatusCard.Controls.Add(rowEngineActions);
+
+            var rowEngineControls = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 10)
+            };
+
+            var pnlDeviceCol = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                Margin = new Padding(0, 0, 24, 4)
+            };
+            _lblKerkenezRunOn = new Label
+            {
+                Text = "Run On:",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.75F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(45, 50, 60),
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            _cboKerkenezDevice = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 285,
+                Height = 28,
+                Font = new Font("Segoe UI", 9F)
+            };
+            _cboKerkenezDevice.Items.Add("GPU (Vulkan — Auto CPU Fallback)");
+            _cboKerkenezDevice.Items.Add("CPU Only");
+            _cboKerkenezDevice.SelectedIndex = 0;
+            pnlDeviceCol.Controls.Add(_lblKerkenezRunOn);
+            pnlDeviceCol.Controls.Add(_cboKerkenezDevice);
+
+            var pnlEnginePortCol = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            _lblKerkenezPort = new Label
+            {
+                Text = "Server Port:",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.75F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(45, 50, 60),
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            _numKerkenezPort = new NumericUpDown
+            {
+                Width = 110,
+                Height = 28,
+                Minimum = 1024,
+                Maximum = 65535,
+                Value = SummarizationEngineInstallerService.DefaultPort,
+                Font = new Font("Segoe UI", 9.5F)
+            };
+            _lblKerkenezPortHint = new Label
+            {
+                Text = "Shared with Kerkenez News on localhost (default: 18787)",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 7.75F),
+                ForeColor = Color.FromArgb(110, 118, 130),
+                Margin = new Padding(0, 3, 0, 0)
+            };
+            pnlEnginePortCol.Controls.Add(_lblKerkenezPort);
+            pnlEnginePortCol.Controls.Add(_numKerkenezPort);
+            pnlEnginePortCol.Controls.Add(_lblKerkenezPortHint);
+
+            rowEngineControls.Controls.Add(pnlDeviceCol);
+            rowEngineControls.Controls.Add(pnlEnginePortCol);
+
+            _chkKerkenezKeepInMemory = new CheckBox
+            {
+                Text = "Keep model in memory after loaded (uncheck to stop engine immediately after each task)",
+                AutoSize = true,
+                Checked = true,
+                Margin = new Padding(0, 2, 0, 6),
+                Font = new Font("Segoe UI", 9F),
+                Cursor = Cursors.Hand
+            };
+
+            _pnlKerkenezEngineContainer.Controls.Add(pnlEngineStatusCard);
+            _pnlKerkenezEngineContainer.Controls.Add(rowEngineControls);
+            _pnlKerkenezEngineContainer.Controls.Add(_chkKerkenezKeepInMemory);
 
             // ------------------ 1A. llama.cpp Container ------------------
             _pnlLlamaContainer = new FlowLayoutPanel
@@ -846,7 +1062,7 @@ namespace KerkenezMail.UI.Tabs
                 Minimum = 500,
                 Maximum = 500000,
                 Increment = 500,
-                Value = 4000,
+                Value = 12000,
                 Font = new Font("Segoe UI", 9.5F)
             };
 
@@ -883,17 +1099,17 @@ namespace KerkenezMail.UI.Tabs
                 Margin = new Padding(0, 5, 6, 0)
             };
 
-            _btnPreset4k = CreateCharLimitPresetChip("4,000 chars (Default)", 4000);
+            _btnPreset4k = CreateCharLimitPresetChip("4,000 chars", 4000);
             _btnPreset8k = CreateCharLimitPresetChip("8,000 chars", 8000);
+            _btnPreset12k = CreateCharLimitPresetChip("12,000 chars (Default)", 12000);
             _btnPreset16k = CreateCharLimitPresetChip("16,000 chars", 16000);
-            _btnPreset32k = CreateCharLimitPresetChip("32,000 chars", 32000);
             _btnPresetInf = CreateCharLimitPresetChip("♾️ Unlimited", 0);
 
             rowCharPresets.Controls.Add(_lblCharPresets);
             rowCharPresets.Controls.Add(_btnPreset4k);
             rowCharPresets.Controls.Add(_btnPreset8k);
+            rowCharPresets.Controls.Add(_btnPreset12k);
             rowCharPresets.Controls.Add(_btnPreset16k);
-            rowCharPresets.Controls.Add(_btnPreset32k);
             rowCharPresets.Controls.Add(_btnPresetInf);
 
             _pnlEmailLengthContainer.Controls.Add(_lblSummaryCharsHeader);
@@ -940,6 +1156,7 @@ namespace KerkenezMail.UI.Tabs
             pnlLlmCard.Controls.Add(_barBackendOptions);
             pnlLlmCard.Controls.Add(_pnlBatteryActiveWarning);
             pnlLlmCard.Controls.Add(_cboAiBackend);
+            pnlLlmCard.Controls.Add(_pnlKerkenezEngineContainer);
             pnlLlmCard.Controls.Add(_pnlLlamaContainer);
             pnlLlmCard.Controls.Add(_pnlOllamaContainer);
             pnlLlmCard.Controls.Add(_pnlCloudContainer);
@@ -2251,22 +2468,192 @@ namespace KerkenezMail.UI.Tabs
         {
             int idx = _cboAiBackend.SelectedIndex;
 
-            UpdateButtonState(_btnBackendLlama, idx == 0);
-            UpdateButtonState(_btnBackendOllama, idx == 1);
-            UpdateButtonState(_btnBackendCloud, idx == 2);
-            UpdateButtonState(_btnBackendNoAi, idx == 3);
+            UpdateButtonState(_btnBackendKerkenezEngine, idx == 0);
+            UpdateButtonState(_btnBackendLlama, idx == 1);
+            UpdateButtonState(_btnBackendOllama, idx == 2);
+            UpdateButtonState(_btnBackendCloud, idx == 3);
+            UpdateButtonState(_btnBackendNoAi, idx == 4);
 
-            _pnlLlamaContainer.Visible = (idx == 0);
-            _pnlOllamaContainer.Visible = (idx == 1);
-            _pnlCloudContainer.Visible = (idx == 2);
-            _pnlNoAiContainer.Visible = (idx == 3);
-            _pnlGlobalParams.Visible = (idx != 3);
-            _lblTokenTip.Visible = (idx != 3);
-            _pnlEmailLengthContainer.Visible = (idx != 3);
-            _rowTestLlm.Visible = (idx != 3);
+            _pnlKerkenezEngineContainer.Visible = (idx == 0);
+            _pnlLlamaContainer.Visible = (idx == 1);
+            _pnlOllamaContainer.Visible = (idx == 2);
+            _pnlCloudContainer.Visible = (idx == 3);
+            _pnlNoAiContainer.Visible = (idx == 4);
+
+            // Hide Temperature, Max Response Tokens, and tip when Kerkenez Engine or No AI is selected
+            bool showAdvancedGlobalParams = (idx != 0 && idx != 4);
+            _pnlGlobalParams.Visible = showAdvancedGlobalParams;
+            _lblTokenTip.Visible = showAdvancedGlobalParams;
+
+            // Keep Email Ingestion Limit and Test Connection visible for all active AI backends (including Kerkenez Engine)
+            _pnlEmailLengthContainer.Visible = (idx != 4);
+            _rowTestLlm.Visible = (idx != 4);
             _lblLlmTestResult.Text = "";
 
+            if (idx == 0)
+            {
+                RefreshKerkenezEngineStatus();
+            }
+
             UpdateBatteryNotice();
+        }
+
+        public void RefreshKerkenezEngineStatus()
+        {
+            if (this.IsDisposed || _lblKerkenezStatusBadge == null || _btnKerkenezAction == null) return;
+            if (this.InvokeRequired)
+            {
+                this.BeginInvoke(new Action(RefreshKerkenezEngineStatus));
+                return;
+            }
+
+            var status = SummarizationEngineInstallerService.GetStatus();
+            if (status.IsInstalled)
+            {
+                _lblKerkenezStatusBadge.Text = "✓  " + Lang.Format(StringKeys.SettingsKerkenezStatusInstalled, status.InstalledVersion);
+                _lblKerkenezStatusBadge.ForeColor = Color.FromArgb(22, 128, 60);
+
+                if (!string.IsNullOrWhiteSpace(_availableKerkenezUpdateVersion) &&
+                    SummarizationEngineInstallerService.IsNewerVersion(status.InstalledVersion, _availableKerkenezUpdateVersion))
+                {
+                    _btnKerkenezAction.Text = "⬆️  " + Lang.Format(StringKeys.SettingsKerkenezBtnUpdate, _availableKerkenezUpdateVersion);
+                    _btnKerkenezAction.BackColor = Color.FromArgb(0, 102, 204);
+                    _btnKerkenezAction.ForeColor = Color.White;
+                    _btnKerkenezAction.FlatAppearance.BorderColor = Color.FromArgb(0, 90, 180);
+                }
+                else
+                {
+                    _availableKerkenezUpdateVersion = null;
+                    _btnKerkenezAction.Text = "🔄  " + Lang.T(StringKeys.SettingsKerkenezBtnCheckUpdate);
+                    _btnKerkenezAction.BackColor = Color.FromArgb(240, 244, 250);
+                    _btnKerkenezAction.ForeColor = Color.FromArgb(30, 45, 65);
+                    _btnKerkenezAction.FlatAppearance.BorderColor = Color.FromArgb(195, 210, 230);
+                }
+            }
+            else
+            {
+                _availableKerkenezUpdateVersion = null;
+                _lblKerkenezStatusBadge.Text = "●  " + Lang.T(StringKeys.SettingsKerkenezStatusNotInstalled);
+                _lblKerkenezStatusBadge.ForeColor = Color.FromArgb(145, 95, 0);
+                _btnKerkenezAction.Text = "⬇️  " + Lang.T(StringKeys.SettingsKerkenezBtnInstall);
+                _btnKerkenezAction.BackColor = Color.FromArgb(0, 102, 204);
+                _btnKerkenezAction.ForeColor = Color.White;
+                _btnKerkenezAction.FlatAppearance.BorderColor = Color.FromArgb(0, 90, 180);
+            }
+
+            _btnKerkenezAction.Enabled = !_isKerkenezBusy;
+            if (_btnKerkenezCancel != null)
+            {
+                _btnKerkenezCancel.Text = Lang.T(StringKeys.SettingsKerkenezBtnCancel);
+                _btnKerkenezCancel.Visible = _isKerkenezBusy && _kerkenezOpCts != null;
+            }
+        }
+
+        private async void OnKerkenezActionClick(object? sender, EventArgs e)
+        {
+            if (_isKerkenezBusy) return;
+
+            var currentStatus = SummarizationEngineInstallerService.GetStatus();
+            bool shouldInstallOrUpdate = !currentStatus.IsInstalled || !string.IsNullOrWhiteSpace(_availableKerkenezUpdateVersion);
+
+            _isKerkenezBusy = true;
+            _kerkenezOpCts?.Dispose();
+            _kerkenezOpCts = new CancellationTokenSource();
+            var ct = _kerkenezOpCts.Token;
+            RefreshKerkenezEngineStatus();
+
+            try
+            {
+                if (!shouldInstallOrUpdate)
+                {
+                    _lblKerkenezProgress.ForeColor = Color.FromArgb(0, 102, 204);
+                    _lblKerkenezProgress.Text = Lang.T(StringKeys.SettingsKerkenezCheckingUpdate);
+
+                    var checkRes = await SummarizationEngineInstallerService.CheckForUpdateAsync(ct: ct);
+                    if (this.IsDisposed) return;
+
+                    if (checkRes.Success)
+                    {
+                        if (checkRes.UpdateAvailable)
+                        {
+                            _availableKerkenezUpdateVersion = checkRes.LatestVersion;
+                            _lblKerkenezProgress.ForeColor = Color.FromArgb(0, 102, 204);
+                            _lblKerkenezProgress.Text = Lang.Format(StringKeys.SettingsKerkenezUpdateAvailable, checkRes.InstalledVersion, checkRes.LatestVersion);
+                        }
+                        else
+                        {
+                            _availableKerkenezUpdateVersion = null;
+                            _lblKerkenezProgress.ForeColor = Color.FromArgb(22, 128, 60);
+                            _lblKerkenezProgress.Text = Lang.Format(StringKeys.SettingsKerkenezUpToDate, checkRes.InstalledVersion);
+                        }
+                    }
+                    else
+                    {
+                        _lblKerkenezProgress.ForeColor = Color.FromArgb(190, 40, 40);
+                        _lblKerkenezProgress.Text = checkRes.Message;
+                    }
+                    return;
+                }
+
+                var progress = new Progress<string>(msg =>
+                {
+                    if (!this.IsDisposed && _lblKerkenezProgress != null)
+                    {
+                        _lblKerkenezProgress.ForeColor = Color.FromArgb(0, 102, 204);
+                        _lblKerkenezProgress.Text = msg;
+                    }
+                });
+
+                var installRes = await SummarizationEngineInstallerService.InstallOrUpdateFromReleaseAsync(
+                    progress: progress,
+                    ct: ct,
+                    stopOwnedEngine: () => _llamaManager?.Stop(_logger));
+
+                if (this.IsDisposed) return;
+
+                _logger.Report(installRes.Success
+                    ? $"[✓] [KerkenezEngine] {installRes.Message}"
+                    : $"[!] [KerkenezEngine] {installRes.Message}");
+
+                if (installRes.Success)
+                {
+                    _availableKerkenezUpdateVersion = null;
+                    _lblKerkenezProgress.ForeColor = Color.FromArgb(22, 128, 60);
+                    _lblKerkenezProgress.Text = installRes.Message;
+
+                    // Automatically activate KerkenezEngine and persist settings
+                    _cboAiBackend.SelectedIndex = 0;
+                    var s = _configService.Settings;
+                    s.AiBackend = "KerkenezEngine";
+                    s.KerkenezEngineDevice = _cboKerkenezDevice.SelectedIndex == 1 ? "Cpu" : "Gpu";
+                    s.KerkenezEngineKeepInMemory = _chkKerkenezKeepInMemory.Checked;
+                    s.KerkenezEnginePort = (int)_numKerkenezPort.Value;
+                    _configService.SaveConfig();
+                    SettingsSaved?.Invoke();
+                }
+                else
+                {
+                    _lblKerkenezProgress.ForeColor = Color.FromArgb(190, 40, 40);
+                    _lblKerkenezProgress.Text = installRes.Message;
+                }
+
+                MessageBox.Show(
+                    this,
+                    installRes.Message,
+                    installRes.Success ? Lang.T(StringKeys.CommonSuccess) : Lang.T(StringKeys.CommonWarning),
+                    MessageBoxButtons.OK,
+                    installRes.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                _isKerkenezBusy = false;
+                _kerkenezOpCts?.Dispose();
+                _kerkenezOpCts = null;
+                if (!this.IsDisposed)
+                {
+                    RefreshKerkenezEngineStatus();
+                }
+            }
         }
 
         public void UpdateBatteryNotice()
@@ -2296,7 +2683,7 @@ namespace KerkenezMail.UI.Tabs
             if (_pnlBatteryActiveWarning != null)
             {
                 int idx = _cboAiBackend.SelectedIndex;
-                _pnlBatteryActiveWarning.Visible = isBatterySaverActive && idx != 3;
+                _pnlBatteryActiveWarning.Visible = isBatterySaverActive && idx != 4;
             }
         }
 
@@ -2332,21 +2719,32 @@ namespace KerkenezMail.UI.Tabs
             // AI Backend Selection (preserving user's configured backend even if currently on battery)
             if (s.IsExplicitAiDisabled)
             {
-                _cboAiBackend.SelectedIndex = 3;
+                _cboAiBackend.SelectedIndex = 4;
             }
-            else if (string.Equals(s.AiBackend, "Ollama", StringComparison.OrdinalIgnoreCase))
+            else if (string.Equals(s.AiBackend, "LlamaCpp", StringComparison.OrdinalIgnoreCase))
             {
                 _cboAiBackend.SelectedIndex = 1;
             }
-            else if (string.Equals(s.AiBackend, "Cloud", StringComparison.OrdinalIgnoreCase))
+            else if (string.Equals(s.AiBackend, "Ollama", StringComparison.OrdinalIgnoreCase))
             {
                 _cboAiBackend.SelectedIndex = 2;
+            }
+            else if (string.Equals(s.AiBackend, "Cloud", StringComparison.OrdinalIgnoreCase))
+            {
+                _cboAiBackend.SelectedIndex = 3;
             }
             else
             {
                 _cboAiBackend.SelectedIndex = 0;
             }
             UpdateAiBackendPanelsVisibility();
+
+            // Kerkenez Engine settings
+            _cboKerkenezDevice.SelectedIndex = s.IsKerkenezEngineCpuOnly ? 1 : 0;
+            _chkKerkenezKeepInMemory.Checked = s.KerkenezEngineKeepInMemory;
+            int enginePort = s.KerkenezEnginePort > 0 ? s.KerkenezEnginePort : SummarizationEngineInstallerService.DefaultPort;
+            _numKerkenezPort.Value = Math.Max(_numKerkenezPort.Minimum, Math.Min(_numKerkenezPort.Maximum, enginePort));
+            RefreshKerkenezEngineStatus();
 
             _chkDisableAiOnBattery.Checked = s.DisableAiOnBattery;
             UpdateBatteryNotice();
@@ -2375,7 +2773,7 @@ namespace KerkenezMail.UI.Tabs
             if (s.MaxSummaryEmailChars <= 0)
             {
                 _chkUnlimitedEmailChars.Checked = true;
-                _numMaxSummaryChars.Value = 4000;
+                _numMaxSummaryChars.Value = 12000;
                 _numMaxSummaryChars.Enabled = false;
             }
             else
@@ -2608,10 +3006,23 @@ namespace KerkenezMail.UI.Tabs
             // 1. AI Engine Section
             if (_lblSecLlm != null) _lblSecLlm.Text = Lang.T(StringKeys.SettingsSecAiBackend);
             if (_lblBackend != null) _lblBackend.Text = Lang.T(StringKeys.SettingsBackendSelect);
+            if (_btnBackendKerkenezEngine != null) _btnBackendKerkenezEngine.Text = Lang.T(StringKeys.SettingsBackendKerkenezEngine);
             if (_btnBackendLlama != null) _btnBackendLlama.Text = Lang.T(StringKeys.SettingsBackendLlama);
             if (_btnBackendOllama != null) _btnBackendOllama.Text = Lang.T(StringKeys.SettingsBackendOllama);
             if (_btnBackendCloud != null) _btnBackendCloud.Text = Lang.T(StringKeys.SettingsBackendCloud);
             if (_btnBackendNoAi != null) _btnBackendNoAi.Text = Lang.T(StringKeys.SettingsBackendNoAi);
+            if (_lblKerkenezRunOn != null) _lblKerkenezRunOn.Text = Lang.T(StringKeys.SettingsKerkenezRunOn);
+            if (_cboKerkenezDevice != null && _cboKerkenezDevice.Items.Count >= 2)
+            {
+                int prevDev = _cboKerkenezDevice.SelectedIndex;
+                _cboKerkenezDevice.Items[0] = Lang.T(StringKeys.SettingsKerkenezDeviceGpu);
+                _cboKerkenezDevice.Items[1] = Lang.T(StringKeys.SettingsKerkenezDeviceCpu);
+                _cboKerkenezDevice.SelectedIndex = prevDev >= 0 ? prevDev : 0;
+            }
+            if (_chkKerkenezKeepInMemory != null) _chkKerkenezKeepInMemory.Text = Lang.T(StringKeys.SettingsKerkenezKeepInMemory);
+            if (_lblKerkenezPort != null) _lblKerkenezPort.Text = Lang.T(StringKeys.SettingsKerkenezPort);
+            if (_lblKerkenezPortHint != null) _lblKerkenezPortHint.Text = Lang.T(StringKeys.SettingsKerkenezPortHint);
+            RefreshKerkenezEngineStatus();
             if (_lblWarnTitle != null) _lblWarnTitle.Text = Lang.T(StringKeys.SettingsBatteryWarningTitle);
             if (_lblWarnDesc != null) _lblWarnDesc.Text = Lang.T(StringKeys.SettingsBatteryWarningDesc);
             if (_lblModel != null) _lblModel.Text = Lang.T(StringKeys.SettingsLlamaModelPath);
@@ -2656,10 +3067,10 @@ namespace KerkenezMail.UI.Tabs
             if (_lblSummaryCharsDesc != null) _lblSummaryCharsDesc.Text = Lang.T(StringKeys.SettingsEmailLimitDesc);
             if (_chkUnlimitedEmailChars != null) _chkUnlimitedEmailChars.Text = Lang.T(StringKeys.SettingsUnlimited);
             if (_lblCharPresets != null) _lblCharPresets.Text = Lang.T(StringKeys.SettingsPresets);
-            if (_btnPreset4k != null) _btnPreset4k.Text = Lang.T(StringKeys.SettingsCharsDefault);
+            if (_btnPreset4k != null) _btnPreset4k.Text = Lang.T(StringKeys.SettingsChars4k);
             if (_btnPreset8k != null) _btnPreset8k.Text = Lang.T(StringKeys.SettingsChars8k);
+            if (_btnPreset12k != null) _btnPreset12k.Text = Lang.T(StringKeys.SettingsChars12kDefault);
             if (_btnPreset16k != null) _btnPreset16k.Text = Lang.T(StringKeys.SettingsChars16k);
-            if (_btnPreset32k != null) _btnPreset32k.Text = Lang.T(StringKeys.SettingsChars32k);
             if (_btnPresetInf != null) _btnPresetInf.Text = Lang.T(StringKeys.SettingsCharsUnlimited);
 
             // Test Connection
@@ -3167,29 +3578,79 @@ namespace KerkenezMail.UI.Tabs
             string url;
             string model;
             string? apiKey = null;
+            bool stopOwnedAfterTest = false;
 
-            if (_cboAiBackend.SelectedIndex == 1) // Ollama
+            try
             {
-                url = _txtOllamaUrl.Text.Trim();
-                model = _txtOllamaModel.Text.Trim();
-            }
-            else if (_cboAiBackend.SelectedIndex == 2) // Cloud
-            {
-                url = _txtCloudUrl.Text.Trim();
-                model = _txtCloudModel.Text.Trim();
-                apiKey = _txtCloudApiKey.Text.Trim();
-            }
-            else // llama.cpp
-            {
-                url = _txtServerUrl.Text.Trim();
-                model = "default";
-            }
+                if (_cboAiBackend.SelectedIndex == 0) // Kerkenez Engine
+                {
+                    var engineStatus = SummarizationEngineInstallerService.GetStatus();
+                    if (!engineStatus.IsInstalled)
+                    {
+                        _lblLlmTestResult.ForeColor = Color.Red;
+                        _lblLlmTestResult.Text = "✗ Kerkenez Engine is not installed yet. Click 'Install Engine' above.";
+                        return;
+                    }
 
-            var (success, msg) = await _llmService.TestLlmConnectionDetailedAsync(url, model, apiKey);
+                    int port = (int)_numKerkenezPort.Value;
+                    bool cpuOnly = _cboKerkenezDevice.SelectedIndex == 1;
+                    url = $"http://127.0.0.1:{port}/v1/chat/completions";
+                    model = engineStatus.ModelId;
 
-            _btnTestLlm.Enabled = true;
-            _lblLlmTestResult.ForeColor = success ? Color.DarkGreen : Color.Red;
-            _lblLlmTestResult.Text = msg;
+                    if (_llamaManager != null)
+                    {
+                        bool alreadyReady = await _llamaManager.IsServerReadyAsync("127.0.0.1", port);
+                        if (!alreadyReady)
+                        {
+                            _lblLlmTestResult.Text = "Starting Kerkenez Engine...";
+                            bool started = await _llamaManager.StartFromBundleAsync(
+                                ConfigService.SummarizationEngineFolder,
+                                port,
+                                cpuOnly,
+                                _logger);
+                            if (!started)
+                            {
+                                _lblLlmTestResult.ForeColor = Color.Red;
+                                _lblLlmTestResult.Text = "✗ Could not start Kerkenez Engine. Check Live Logs for details.";
+                                return;
+                            }
+                            stopOwnedAfterTest = !_chkKerkenezKeepInMemory.Checked;
+                        }
+                    }
+                }
+                else if (_cboAiBackend.SelectedIndex == 2) // Ollama
+                {
+                    url = _txtOllamaUrl.Text.Trim();
+                    model = _txtOllamaModel.Text.Trim();
+                }
+                else if (_cboAiBackend.SelectedIndex == 3) // Cloud
+                {
+                    url = _txtCloudUrl.Text.Trim();
+                    model = _txtCloudModel.Text.Trim();
+                    apiKey = _txtCloudApiKey.Text.Trim();
+                }
+                else // llama.cpp
+                {
+                    url = _txtServerUrl.Text.Trim();
+                    model = "default";
+                }
+
+                var (success, msg) = await _llmService.TestLlmConnectionDetailedAsync(url, model, apiKey);
+
+                _lblLlmTestResult.ForeColor = success ? Color.DarkGreen : Color.Red;
+                _lblLlmTestResult.Text = msg;
+            }
+            finally
+            {
+                if (stopOwnedAfterTest && _llamaManager != null && _llamaManager.OwnsRunningProcess)
+                {
+                    _llamaManager.Stop(_logger);
+                }
+                if (!this.IsDisposed)
+                {
+                    _btnTestLlm.Enabled = true;
+                }
+            }
         }
 
         private async void OnRestartDaemonClick(object? sender, EventArgs e)
@@ -3346,26 +3807,49 @@ namespace KerkenezMail.UI.Tabs
         {
             var s = _configService.Settings;
 
+            string prevBackend = s.AiBackend;
+            string prevEngineDevice = s.KerkenezEngineDevice;
+            int prevEnginePort = s.KerkenezEnginePort;
+
             // AI Backend Selection
             if (_cboAiBackend.SelectedIndex == 1)
             {
-                s.AiBackend = "Ollama";
+                s.AiBackend = "LlamaCpp";
             }
             else if (_cboAiBackend.SelectedIndex == 2)
             {
-                s.AiBackend = "Cloud";
+                s.AiBackend = "Ollama";
             }
             else if (_cboAiBackend.SelectedIndex == 3)
+            {
+                s.AiBackend = "Cloud";
+            }
+            else if (_cboAiBackend.SelectedIndex == 4)
             {
                 s.AiBackend = "None";
             }
             else
             {
-                s.AiBackend = "LlamaCpp";
+                s.AiBackend = "KerkenezEngine";
             }
+
+            // Kerkenez Engine settings
+            s.KerkenezEngineDevice = _cboKerkenezDevice.SelectedIndex == 1 ? "Cpu" : "Gpu";
+            s.KerkenezEngineKeepInMemory = _chkKerkenezKeepInMemory.Checked;
+            s.KerkenezEnginePort = (int)_numKerkenezPort.Value;
 
             // Power Management
             s.DisableAiOnBattery = _chkDisableAiOnBattery.Checked;
+
+            // Stop owned local engine if user disabled AI or changed local runtime config
+            bool localRuntimeChanged = !string.Equals(prevBackend, s.AiBackend, StringComparison.OrdinalIgnoreCase) ||
+                                       !string.Equals(prevEngineDevice, s.KerkenezEngineDevice, StringComparison.OrdinalIgnoreCase) ||
+                                       prevEnginePort != s.KerkenezEnginePort ||
+                                       s.IsAiDisabled;
+            if (localRuntimeChanged && _llamaManager != null && _llamaManager.OwnsRunningProcess)
+            {
+                _llamaManager.Stop(_logger);
+            }
 
             // llama.cpp settings
             s.LlamaModelPath = _txtModelPath.Text.Trim();
@@ -3638,6 +4122,17 @@ namespace KerkenezMail.UI.Tabs
                 LoadSettings();
                 SettingsSaved?.Invoke();
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { _kerkenezOpCts?.Cancel(); } catch { }
+                try { _kerkenezOpCts?.Dispose(); } catch { }
+                _kerkenezOpCts = null;
+            }
+            base.Dispose(disposing);
         }
     }
 }

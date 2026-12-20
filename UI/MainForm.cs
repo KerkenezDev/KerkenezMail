@@ -240,7 +240,7 @@ namespace KerkenezMail.UI
                 UpdateMetrics();
             };
 
-            _settingsView = new SettingsView(_configService, _llmService, logger, _mailDb, _agentSettingsService);
+            _settingsView = new SettingsView(_configService, _llmService, logger, _mailDb, _agentSettingsService, _llamaManager);
             _settingsView.SettingsSaved += () =>
             {
                 _summariesView.ApplyAiModeLayout();
@@ -483,6 +483,24 @@ namespace KerkenezMail.UI
             else if (_configService.Settings.IsAiDisabled)
             {
                 status = Lang.T(StringKeys.StatusDisabledClassic);
+            }
+            else if (_configService.Settings.IsKerkenezEngine)
+            {
+                var engineStatus = SummarizationEngineInstallerService.GetStatus();
+                if (!engineStatus.IsInstalled)
+                {
+                    status = Lang.T(StringKeys.StatusKerkenezEngineNotInstalled);
+                }
+                else if (_llamaManager.IsRunning)
+                {
+                    status = _configService.Settings.KerkenezEngineKeepInMemory
+                        ? Lang.T(StringKeys.StatusKerkenezEngineLoaded)
+                        : Lang.T(StringKeys.StatusOnDemandVram);
+                }
+                else
+                {
+                    status = Lang.T(StringKeys.StatusKerkenezEngineReady);
+                }
             }
             else
             {
