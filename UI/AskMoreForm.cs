@@ -895,7 +895,19 @@ namespace KerkenezMail.UI
                 return;
             }
 
+            bool isKerkenez = settings.IsKerkenezEngine;
             bool isLlama = string.Equals(settings.AiBackend, "LlamaCpp", StringComparison.OrdinalIgnoreCase);
+
+            if (isKerkenez && !SummarizationEngineInstallerService.GetStatus().IsInstalled)
+            {
+                const string engineErr = "Kerkenez Summarization Engine is not installed. Go to Settings > AI Backend and click 'Install Engine'.";
+                _session.Turns[turnIndex].Answer = engineErr;
+                _session.Turns[turnIndex].IsError = true;
+                targetRtb.SetMarkdown(engineErr, _email.ExtractedLinks, scrollToEnd: false);
+                FinishTurnUi(turnIndex, isSingleView, hasContent: true, wasStopped: false);
+                return;
+            }
+
             if (isLlama)
             {
                 string? modelErr = null;
@@ -962,7 +974,32 @@ namespace KerkenezMail.UI
                 await _inferenceSemaphore.WaitAsync(ct);
                 semaphoreAcquired = true;
 
-                if (isLlama && settings.AutoStartLlamaServer)
+                if (isKerkenez)
+                {
+                    SetActiveStatus(isSingleView, Lang.T(StringKeys.AskMoreStartingModel));
+                    _statusUpdated?.Invoke(
+                        $"Answering question on \"{_email.Subject}\"...",
+                        settings.IsKerkenezEngineCpuOnly ? "In Use (CPU)" : "In Use (GPU)");
+
+                    bool serverStarted = await _llamaManager.StartFromBundleAsync(
+                        ConfigService.SummarizationEngineFolder,
+                        settings.KerkenezEnginePort,
+                        settings.IsKerkenezEngineCpuOnly,
+                        logger: _logger,
+                        ct: ct);
+
+                    if (!serverStarted)
+                    {
+                        const string failMsg = "Could not start Kerkenez Summarization Engine. Please check Live Logs for details.";
+                        _session.Turns[turnIndex].Answer = failMsg;
+                        _session.Turns[turnIndex].IsError = true;
+                        targetRtb.SetMarkdown(failMsg, _email.ExtractedLinks, scrollToEnd: false);
+                        _statusUpdated?.Invoke(Lang.T(StringKeys.StatusModelLoadFailed), Lang.T(StringKeys.StatusVramFree));
+                        FinishTurnUi(turnIndex, isSingleView, hasContent: true, wasStopped: false);
+                        return;
+                    }
+                }
+                else if (isLlama && settings.AutoStartLlamaServer)
                 {
                     SetActiveStatus(isSingleView, Lang.T(StringKeys.AskMoreStartingModel));
                     _statusUpdated?.Invoke($"Answering question on \"{_email.Subject}\"...", "In Use (GPU)");
@@ -1036,7 +1073,19 @@ namespace KerkenezMail.UI
                     }
                 }
 
-                if (isLlama && settings.AutoStartLlamaServer)
+                if (isKerkenez)
+                {
+                    if (!settings.KerkenezEngineKeepInMemory && !_isBatchSyncing())
+                    {
+                        _llamaManager.Stop(_logger);
+                        _statusUpdated?.Invoke(Lang.T(StringKeys.StatusReady), Lang.T(StringKeys.StatusVramFree));
+                    }
+                    else
+                    {
+                        _statusUpdated?.Invoke(Lang.T(StringKeys.StatusReady), Lang.T(StringKeys.StatusKerkenezEngineLoaded));
+                    }
+                }
+                else if (isLlama && settings.AutoStartLlamaServer)
                 {
                     if (settings.InstantVramUnload && !_isBatchSyncing())
                     {

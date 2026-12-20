@@ -35,7 +35,72 @@ namespace KerkenezMail.Services
             if (maxChars <= 0 || fullBody.Length <= maxChars)
                 return fullBody;
 
-            return fullBody.Substring(0, maxChars) + "\r\n\r\n... [Remaining email content truncated for AI context length limit]";
+            // Smart head+tail truncation keeps opening context AND latest reply/footer for long threads
+            const string middleMarker = "\r\n\r\n... [Middle content truncated for AI context length limit] ...\r\n\r\n";
+            if (maxChars <= middleMarker.Length + 120)
+            {
+                return fullBody.Substring(0, maxChars) + "\r\n\r\n... [Remaining email content truncated for AI context length limit]";
+            }
+
+            int contentBudget = maxChars - middleMarker.Length;
+            int headBudget = (int)Math.Round(contentBudget * 0.65);
+            int tailBudget = contentBudget - headBudget;
+
+            int headEnd = FindCleanEndBoundary(fullBody, headBudget);
+            int tailStart = FindCleanStartBoundary(fullBody, fullBody.Length - tailBudget);
+            if (tailStart <= headEnd)
+            {
+                return fullBody;
+            }
+
+            string head = fullBody.Substring(0, headEnd).TrimEnd();
+            string tail = fullBody.Substring(tailStart).TrimStart();
+            return head + middleMarker + tail;
+        }
+
+        private static int FindCleanEndBoundary(string text, int targetEnd)
+        {
+            targetEnd = Math.Clamp(targetEnd, 1, text.Length);
+            int searchBack = Math.Min(200, targetEnd / 4);
+            int minIdx = targetEnd - searchBack;
+
+            int nl = text.LastIndexOf('\n', targetEnd - 1, searchBack);
+            if (nl >= minIdx) return nl;
+
+            int sp = text.LastIndexOf(' ', targetEnd - 1, searchBack);
+            if (sp >= minIdx) return sp;
+
+            return targetEnd;
+        }
+
+        private static int FindCleanStartBoundary(string text, int targetStart)
+        {
+            targetStart = Math.Clamp(targetStart, 0, text.Length - 1);
+            int remaining = text.Length - targetStart;
+            int searchAhead = Math.Min(200, remaining / 4);
+
+            int nl = text.IndexOf('\n', targetStart, searchAhead);
+            if (nl >= targetStart && nl + 1 < text.Length) return nl + 1;
+
+            int sp = text.IndexOf(' ', targetStart, searchAhead);
+            if (sp >= targetStart && sp + 1 < text.Length) return sp + 1;
+
+            return targetStart;
+        }
+
+        public static bool IsSummaryErrorMessage(string? summary)
+        {
+            if (string.IsNullOrWhiteSpace(summary)) return true;
+            return summary.StartsWith("llama-server", StringComparison.OrdinalIgnoreCase) ||
+                   summary.StartsWith("Kerkenez Engine", StringComparison.OrdinalIgnoreCase) ||
+                   summary.StartsWith("Kerkenez Summarization Engine", StringComparison.OrdinalIgnoreCase) ||
+                   summary.StartsWith("Could not", StringComparison.OrdinalIgnoreCase) ||
+                   summary.StartsWith("No GGUF", StringComparison.OrdinalIgnoreCase) ||
+                   summary.StartsWith("Model file", StringComparison.OrdinalIgnoreCase) ||
+                   summary.StartsWith("AI service", StringComparison.OrdinalIgnoreCase) ||
+                   summary.StartsWith("(Summarization cancelled)", StringComparison.OrdinalIgnoreCase) ||
+                   summary.StartsWith("(No summary", StringComparison.OrdinalIgnoreCase) ||
+                   summary.StartsWith("(Empty response", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string GetEmailContextNotice(EmailItem email)
@@ -64,9 +129,21 @@ namespace KerkenezMail.Services
             return string.Empty;
         }
 
-        private static bool ValidateLlamaModelPath(AppSettings settings, out string errorMessage)
+        private static bool ValidateLocalBackend(AppSettings settings, out string errorMessage)
         {
             errorMessage = string.Empty;
+
+            if (settings.IsKerkenezEngine)
+            {
+                var status = SummarizationEngineInstallerService.GetStatus();
+                if (!status.IsInstalled)
+                {
+                    errorMessage = "Kerkenez Summarization Engine is not installed. Go to Settings > AI Backend and click 'Install Engine'.";
+                    return false;
+                }
+                return true;
+            }
+
             if (!string.Equals(settings.AiBackend, "LlamaCpp", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
@@ -203,7 +280,7 @@ namespace KerkenezMail.Services
                 return string.Empty;
             }
 
-            if (!ValidateLlamaModelPath(settings, out string modelError))
+            if (!ValidateLocalBackend(settings, out string modelError))
             {
                 email.Priority = 2;
                 return modelError;
@@ -215,34 +292,38 @@ namespace KerkenezMail.Services
             var userContent = $"Subject: {email.Subject}\r\n" +
                               $"From: {email.Sender}\r\n" +
                               metadataNotice +
-                              $"Email Content:\r\n{emailContentForLlm}\r\n\r\n" +
-                              $"Read the email above. First write a concise summary (1-3 sentences), then assign the Priority rank (1 = Critical/Urgent emergency ONLY, 2 = Normal/Default for routine emails, 3 = Low/Newsletters/Marketing).\r\n" +
-                              $"Do NOT output scratchpad notes, drafts, or numbered analysis steps.\r\n" +
-                              $"Output strictly in this format:\r\n" +
-                              $"Summary: <1-3 sentence brief>\r\n" +
-                              $"Priority: <1, 2, or 3>";
+                              $"Email Content:\r\n{emailContentForLlm}";
 
-            string systemPrompt = settings.SystemPrompt;
+            string systemPrompt = string.IsNullOrWhiteSpace(settings.SystemPrompt)
+                ? AppSettings.CreateDefault().SystemPrompt
+                : settings.SystemPrompt;
+
             if (!systemPrompt.Contains("Priority", StringComparison.OrdinalIgnoreCase))
             {
-                systemPrompt += "\r\n\r\nPriority Guidelines (Rank from 1 to 3):\r\n" +
-                                "* Priority 2 (Normal - DEFAULT for most emails): Standard work correspondence, routine questions, meeting invites, invoices, and updates.\r\n" +
-                                "* Priority 1 (High / Urgent ONLY): Severe emergencies, production outages, broken CI/CD builds, critical security failures, or urgent same-day deadlines.\r\n" +
-                                "* Priority 3 (Low / Newsletters / Bulk): Marketing promos, sales discounts, newsletters, and automated bulk notifications.\r\n" +
-                                "* Rule: When in doubt between 1 and 2, ALWAYS default to 2.\r\n\r\n" +
-                                "Required Output Format:\r\n" +
+                systemPrompt += "\r\n\r\nAssign Priority 1-3 (2 = Normal DEFAULT, 1 = Urgent outage/security/same-day critical ONLY, 3 = Low newsletters/bulk).\r\n" +
+                                "Output ONLY:\r\n" +
                                 "Summary: <1-3 sentence brief>\r\n" +
                                 "Priority: <1, 2, or 3>";
             }
 
-            // Strict user preference: respect configured token limit without forced overrides
-            int tokenBudget = settings.MaxTokens > 0 ? settings.MaxTokens : 350;
+            double temperature;
+            int tokenBudget;
+            if (settings.IsKerkenezEngine)
+            {
+                (temperature, tokenBudget) = SummarizationEngineInstallerService.GetRecommendedSampling("mail_summary", 0.2, 256);
+            }
+            else
+            {
+                // Strict user preference for custom backends
+                temperature = settings.Temperature;
+                tokenBudget = settings.MaxTokens > 0 ? settings.MaxTokens : 350;
+            }
 
             var (success, rawOrError) = await SendChatCompletionAsync(
                 settings,
                 systemPrompt,
                 userContent,
-                settings.Temperature,
+                temperature,
                 tokenBudget,
                 "(Summarization cancelled)",
                 "(No summary content found in LLM response)",
@@ -325,7 +406,7 @@ namespace KerkenezMail.Services
                 return new AskMoreStreamResult { Success = false, Content = string.Empty };
             }
 
-            if (!ValidateLlamaModelPath(settings, out string modelError))
+            if (!ValidateLocalBackend(settings, out string modelError))
             {
                 return new AskMoreStreamResult { Success = false, Content = modelError };
             }
@@ -359,9 +440,18 @@ namespace KerkenezMail.Services
                 }
             }
 
-            // Keep temperature minimal (0.0) so answers stay strictly grounded in the email
-            const double minimalTemp = 0.0;
-            int tokenBudget = Math.Max(settings.MaxTokens > 0 ? settings.MaxTokens : 350, 1024);
+            double minimalTemp;
+            int tokenBudget;
+            if (settings.IsKerkenezEngine)
+            {
+                (minimalTemp, tokenBudget) = SummarizationEngineInstallerService.GetRecommendedSampling("ask_more", 0.0, 1024);
+            }
+            else
+            {
+                // Keep temperature minimal (0.0) so answers stay strictly grounded in the email
+                minimalTemp = 0.0;
+                tokenBudget = Math.Max(settings.MaxTokens > 0 ? settings.MaxTokens : 350, 1024);
+            }
 
             return await SendStreamingChatCompletionAsync(
                 settings,
@@ -434,7 +524,10 @@ namespace KerkenezMail.Services
             Func<HttpResponseMessage, CancellationToken, Task<AskMoreStreamResult>> handleSuccessResponse,
             CancellationToken ct)
         {
+            bool isKerkenezEngine = settings.IsKerkenezEngine;
             bool isLlama = string.Equals(settings.AiBackend, "LlamaCpp", StringComparison.OrdinalIgnoreCase);
+            bool isLocalLlamaServer = isKerkenezEngine || isLlama;
+            string localServerLabel = isKerkenezEngine ? "Kerkenez Engine" : "llama-server";
             string endpointUrl = settings.GetEffectiveEndpointUrl();
             string modelName = settings.GetEffectiveModelName();
             string? apiKey = settings.GetEffectiveApiKey();
@@ -491,8 +584,8 @@ namespace KerkenezMail.Services
                         }
 
                         string cleanError = ParseErrorMessage(errorText, response.StatusCode);
-                        string msg = isLlama
-                            ? $"llama-server returned an error: {cleanError}"
+                        string msg = isLocalLlamaServer
+                            ? $"{localServerLabel} returned an error: {cleanError}"
                             : $"AI service error: {cleanError}";
                         return new AskMoreStreamResult { Success = false, Content = msg };
                     }
@@ -502,7 +595,7 @@ namespace KerkenezMail.Services
                     bool isConnectionRefused = ex.Message.Contains("actively refused", StringComparison.OrdinalIgnoreCase) ||
                                                ex.Message.Contains("No connection could be made", StringComparison.OrdinalIgnoreCase);
 
-                    if (isLlama)
+                    if (isLocalLlamaServer)
                     {
                         bool isProcessRunning = false;
                         try
@@ -513,7 +606,7 @@ namespace KerkenezMail.Services
 
                         if (!isProcessRunning)
                         {
-                            return new AskMoreStreamResult { Success = false, Content = "llama-server is not running or failed to start. Check Live Logs for details." };
+                            return new AskMoreStreamResult { Success = false, Content = $"{localServerLabel} is not running or failed to start. Check Live Logs for details." };
                         }
 
                         if (attempt < maxRetries - 1 && isConnectionRefused)
@@ -522,7 +615,7 @@ namespace KerkenezMail.Services
                             continue;
                         }
 
-                        return new AskMoreStreamResult { Success = false, Content = "llama-server is not responding. Check Live Logs for details." };
+                        return new AskMoreStreamResult { Success = false, Content = $"{localServerLabel} is not responding. Check Live Logs for details." };
                     }
                     else
                     {
@@ -542,15 +635,15 @@ namespace KerkenezMail.Services
                 }
                 catch (Exception ex)
                 {
-                    string msg = isLlama
-                        ? $"llama-server error: {ex.Message}"
+                    string msg = isLocalLlamaServer
+                        ? $"{localServerLabel} error: {ex.Message}"
                         : $"Could not generate response: {ex.Message}";
                     return new AskMoreStreamResult { Success = false, Content = msg };
                 }
             }
 
-            string timeoutMsg = isLlama
-                ? "llama-server took too long to become ready. Check Live Logs for details."
+            string timeoutMsg = isLocalLlamaServer
+                ? $"{localServerLabel} took too long to become ready. Check Live Logs for details."
                 : "AI service took too long to respond. Please try again.";
             return new AskMoreStreamResult { Success = false, Content = timeoutMsg };
         }

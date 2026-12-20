@@ -24,8 +24,19 @@ namespace KerkenezMail.Models
         // Language / Localization Setting ("en", "tr", etc.)
         public string Language { get; set; } = "en";
 
-        // AI Backend Selection ("LlamaCpp", "Ollama", "Cloud", "None")
-        public string AiBackend { get; set; } = "LlamaCpp";
+        // AI Backend Selection ("KerkenezEngine", "LlamaCpp", "Ollama", "Cloud", "None")
+        public string AiBackend { get; set; } = "KerkenezEngine";
+
+        // 0. Kerkenez Summarization Engine (Suite Default) Settings
+        public string KerkenezEngineDevice { get; set; } = "Gpu"; // "Gpu" or "Cpu"
+        public bool KerkenezEngineKeepInMemory { get; set; } = true;
+        public int KerkenezEnginePort { get; set; } = 18787;
+
+        [JsonIgnore]
+        public bool IsKerkenezEngine => string.Equals(AiBackend, "KerkenezEngine", StringComparison.OrdinalIgnoreCase);
+
+        [JsonIgnore]
+        public bool IsKerkenezEngineCpuOnly => string.Equals(KerkenezEngineDevice, "Cpu", StringComparison.OrdinalIgnoreCase);
 
         // Power Management: Auto No AI on Battery Power
         public bool DisableAiOnBattery { get; set; } = false;
@@ -103,9 +114,9 @@ namespace KerkenezMail.Models
         /// <summary>
         /// Maximum character length of the email body sent to the AI model for summarization.
         /// 0 or negative = Unlimited (send entire email body).
-        /// Default is 4000 characters (~1000 tokens). Minimum configurable is 500 characters.
+        /// Default is 12000 characters. Minimum configurable is 500 characters.
         /// </summary>
-        public int MaxSummaryEmailChars { get; set; } = 4000;
+        public int MaxSummaryEmailChars { get; set; } = 12000;
 
         // Email Fetching Options
         public int MaxEmailsPerAccount { get; set; } = 15;
@@ -288,29 +299,22 @@ namespace KerkenezMail.Models
         public bool StartWithWindows { get; set; } = false;
 
         // System Prompt for AI Summarizer
-        public string SystemPrompt { get; set; } = 
-            "You are an executive assistant analyzing and summarizing incoming emails for the user.\r\n" +
-            "Rules:\r\n" +
-            "1. Priority Ranking: Assign an urgency/importance rank from 1 to 3:\r\n" +
-            "   * Priority 2 (Normal - DEFAULT for most emails): Standard work correspondence, routine PR reviews, questions, meeting invites, project updates, invoices, personal messages, and general communications. If an email is not a critical emergency or bulk promotional digest, it is Priority 2.\r\n" +
-            "   * Priority 1 (High / Urgent ONLY): Severe emergencies, production outages, broken CI/CD builds, critical security failures, immediate same-day deadlines, or urgent crisis escalations. Do NOT assign Priority 1 to routine requests, questions, or normal work tasks.\r\n" +
-            "   * Priority 3 (Low / Newsletters / Bulk): Marketing promos, sales discounts, newsletters, market digests, trading signals, bulk announcements, and automated notifications with no personal action required.\r\n" +
-            "   * Calibration: When in doubt between Priority 1 and Priority 2, ALWAYS assign Priority 2.\r\n" +
-            "2. Summary: Write a concise 1-3 sentence executive brief in an objective, neutral third-person perspective. Accurately state key facts, errors, or required actions. Never use first-person pronouns.\r\n" +
-            "3. Format: Return ONLY the summary and priority lines. Do NOT include scratchpad notes, numbered analysis steps, or markdown headers:\r\n" +
+        public string SystemPrompt { get; set; } =
+            "Summarize the email objectively in 1-3 sentences (third-person, no first-person pronouns) and assign Priority 1-3:\r\n" +
+            "- 2 (Normal, DEFAULT): routine work, PR reviews, questions, invites, invoices, updates. When in doubt between 1 and 2, choose 2.\r\n" +
+            "- 1 (Urgent ONLY): production outages, broken main CI, active security incidents, same-day critical deadlines.\r\n" +
+            "- 3 (Low): newsletters, promos, sales, digests, automated bulk mail needing no action.\r\n\r\n" +
+            "Output ONLY:\r\n" +
             "Summary: <1-3 sentence brief>\r\n" +
-            "Priority: <1, 2, or 3>\r\n" +
-            "4. Reasoning Models: If using a reasoning/thinking model (e.g. DeepSeek-R1, Qwen reasoning), keep internal analysis concise (under 150 words) before returning the summary and priority.";
+            "Priority: <1, 2, or 3>";
 
         // System Prompt for "Ask More" Email Q&A
         public string AskMoreSystemPrompt { get; set; } =
-            "You are a precise assistant answering the user's question about a specific email.\r\n" +
-            "Rules:\r\n" +
-            "1. Grounding (STRICT): Answer ONLY using information explicitly present in the provided email (subject, sender, date, body, attachments, and links). Do NOT invent, assume, speculate, or use outside knowledge.\r\n" +
-            "2. Missing Info & Helpful Links: If the requested information is not in the email, state that clearly. If the email provides a link where the user can learn more or find that information, include the exact link using Markdown link syntax with a clear, descriptive label: [Descriptive Label](exact_url_from_email). NEVER fabricate, shorten, or alter URLs—only use exact URLs from the email.\r\n" +
-            "3. Markdown Formatting: Write your answer in clean, well-structured Markdown (headings, bold, bullet or numbered lists, inline code, blockquotes, and [Label](url) links as appropriate).\r\n" +
-            "4. Clarity: Be concise, direct, and factual. Reply in the same language as the user's question when appropriate.\r\n" +
-            "5. Reasoning Models: If using a reasoning/thinking model, keep internal analysis brief before returning the final Markdown answer.";
+            "Answer the user's question strictly using ONLY facts explicitly stated in the provided email (subject, sender, date, body, attachments, links).\r\n" +
+            "- Do NOT invent, assume, or use outside knowledge.\r\n" +
+            "- If missing, clearly state the email does not mention it.\r\n" +
+            "- Cite links using exact unchanged URLs as [Descriptive Label](exact_url). Never modify or fabricate URLs.\r\n" +
+            "- Use clean Markdown, be concise, and reply in the user's language.";
 
         public static AppSettings CreateDefault()
         {
@@ -319,6 +323,13 @@ namespace KerkenezMail.Models
 
         public string GetEffectiveEndpointUrl()
         {
+            if (IsKerkenezEngine)
+            {
+                int port = KerkenezEnginePort > 0 && KerkenezEnginePort <= 65535
+                    ? KerkenezEnginePort
+                    : SummarizationEngineInstallerService.DefaultPort;
+                return $"http://127.0.0.1:{port}/v1/chat/completions";
+            }
             if (string.Equals(AiBackend, "Ollama", StringComparison.OrdinalIgnoreCase))
             {
                 return string.IsNullOrWhiteSpace(OllamaServerUrl) ? "http://127.0.0.1:11434/v1/chat/completions" : OllamaServerUrl.Trim();
@@ -332,6 +343,15 @@ namespace KerkenezMail.Models
 
         public string GetEffectiveModelName()
         {
+            if (IsKerkenezEngine)
+            {
+                var manifest = SummarizationEngineInstallerService.LoadBundleManifest();
+                if (!string.IsNullOrWhiteSpace(manifest?.ModelId))
+                {
+                    return manifest.ModelId.Trim();
+                }
+                return SummarizationEngineInstallerService.DefaultModelId;
+            }
             if (string.Equals(AiBackend, "Ollama", StringComparison.OrdinalIgnoreCase))
             {
                 return string.IsNullOrWhiteSpace(OllamaModelName) ? "llama3.2" : OllamaModelName.Trim();
@@ -362,6 +382,13 @@ namespace KerkenezMail.Models
 
         public string GetConfiguredBackendDisplayName()
         {
+            if (IsKerkenezEngine)
+            {
+                var status = SummarizationEngineInstallerService.GetStatus();
+                return status.IsInstalled
+                    ? "Kerkenez Engine (Qwen3-1.7B IQ4_XS)"
+                    : "Kerkenez Engine (Not Installed)";
+            }
             if (string.Equals(AiBackend, "Ollama", StringComparison.OrdinalIgnoreCase))
             {
                 return $"Ollama ({GetEffectiveModelName()})";
