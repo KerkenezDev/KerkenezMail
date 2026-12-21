@@ -33,11 +33,11 @@ namespace KerkenezMail.Services
 
             try
             {
-                string startMenuLnk = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.Programs),
-                    "Kerkenez Mail.lnk");
+                string? startMenuLnk = File.Exists(ShortcutService.StartMenuShortcutPath)
+                    ? ShortcutService.StartMenuShortcutPath
+                    : (File.Exists(ShortcutService.LegacyStartMenuShortcutPath) ? ShortcutService.LegacyStartMenuShortcutPath : null);
 
-                if (File.Exists(startMenuLnk))
+                if (startMenuLnk != null)
                 {
                     Type? shellType = Type.GetTypeFromProgID("WScript.Shell");
                     if (shellType != null)
